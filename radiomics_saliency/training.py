@@ -111,7 +111,17 @@ class ModelTrainer:
             if epochs_without_improvement >= self.patience_value:
                 break
             self.current_epoch = self.current_epoch + 1
-        self.model.load_state_dict(torch.load(f'{self.storage_path}/weights.pth'))
+        best_path = f'{self.storage_path}/weights.pth'
+        if os.path.exists(best_path):
+            self.model.load_state_dict(torch.load(best_path))
+        else:
+            # No epoch ever beat the initial metric. That happens when masking is severe
+            # enough that the model collapses to a single class (MCC 0), and it is a real
+            # result worth recording -- not a crash. Keep the final weights and persist
+            # them so the rest of the pipeline still finds a checkpoint.
+            print('WARNING: no epoch improved on the initial metric; '
+                  'evaluating final weights instead of a best checkpoint.')
+            torch.save(self.model.state_dict(), best_path)
         _, test_metrics, test_report = self.eval_test_model()
         self.model_metrics['test'] = test_metrics
         with open(f'{self.storage_path}/test.json', 'w') as f:
@@ -142,6 +152,13 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
             test_features = generate_features(test_images, extraction_parameters, True, masks=test_masks)
             m = features[indices_train].mean(0, keepdim=True)
             s = features[indices_train].std(0, unbiased=False, keepdim=True)
+            # A feature can lose all variance once ROAR masking removes enough pixels
+            # (28 of 223 did so at 90% removal). Dividing by a zero std turns the whole
+            # cache into NaN, which then silently poisons training. Flooring the divisor
+            # leaves such features at their centred value of zero instead. The floor is
+            # below the smallest std seen on unmasked data (2.3e-6), so it does not
+            # alter behaviour for any feature that currently works.
+            s = s.clamp_min(1e-6)
             features -= m
             features /= s
             test_features -= m

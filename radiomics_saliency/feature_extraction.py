@@ -344,4 +344,11 @@ def generate_features(images, feature_configs, use_progress=False, masks=None):
             features = torch.concatenate(features, dim=0)
             feature_blocks.append(features)
         features_together = torch.cat(feature_blocks, dim=1)
+    # Texture properties that normalize by a matrix sum (entropy, correlation, ...)
+    # evaluate 0/0 when a mask empties the matrix, which ROAR does at high removal
+    # shares. The resulting NaN propagates through mean/std into the entire cached
+    # feature tensor and silently poisons training. An undefined property carries no
+    # information, so record it as zero. Only values that are already non-finite are
+    # touched, so runs that currently produce clean features are unaffected.
+    features_together = torch.nan_to_num(features_together, nan=0.0, posinf=0.0, neginf=0.0)
     return features_together

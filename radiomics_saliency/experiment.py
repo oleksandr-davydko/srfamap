@@ -51,8 +51,18 @@ def run_experiment(
     run_saliency = kwargs.pop('run_saliency', True)
     run_roar = kwargs.pop('run_roar', True)
     roar_sign = kwargs.pop('roar_sign', 'abs')
-    if roar_sign not in ('abs', 'positive', 'negative'):
-        raise ValueError(f"roar_sign must be 'abs', 'positive' or 'negative'; got '{roar_sign}'.")
+    if roar_sign not in ('abs', 'positive', 'negative', 'both',
+                         'posplusneg', 'postop', 'negtop'):
+        raise ValueError(
+            f"roar_sign must be one of abs, positive, negative, both, posplusneg, "
+            f"postop, negtop; got '{roar_sign}'.")
+    # Share of the attributed pixels that ROAR removes, in percent.
+    roar_percent = float(kwargs.pop('roar_percent', 30))
+    if not 0 < roar_percent <= 100:
+        raise ValueError(f'roar_percent must be in (0, 100]; got {roar_percent}.')
+    roar_percentile = 100 - roar_percent
+    # Keep-and-retrain: remove everything EXCEPT the selection instead of the selection.
+    roar_invert = bool(kwargs.pop('roar_invert', False))
     run_metrics = kwargs.pop('run_metrics', True)
     # ROAR-only mode: re-run just the remove-and-retrain step on top of an existing run.
     # The base model is loaded from its cached weights and the saliency maps from their
@@ -114,9 +124,17 @@ def run_experiment(
         eg_samples=int(kwargs.get('eg_samples', 10)),
         n_steps=int(kwargs.get('saliency_n_steps', 20)),
         eg_baseline_chunk=int(kwargs.get('eg_baseline_chunk', 4)))
-    # Expected-Gradients baseline pool built from real training images.
-    saliency_map_generator.set_baseline_pool(
-        images[indices_train], sample_size=int(kwargs.get('eg_baseline_pool', 64)))
+    # Baseline choice. 'eg' builds an Expected-Gradients pool from real training
+    # images; 'zero' leaves the pool unset so _attribute_batch falls back to captum's
+    # default all-zeros baseline. The zero texture matrix is singular -- normalized
+    # radiomic features are undefined when the matrix sums to zero -- so the zero
+    # baseline can yield NaN/inf attributions. It is exposed deliberately for
+    # comparison against the EG pool.
+    if kwargs.get('ig_baseline', 'eg') == 'zero':
+        print('IG baseline: zero matrix (no Expected-Gradients pool).')
+    else:
+        saliency_map_generator.set_baseline_pool(
+            images[indices_train], sample_size=int(kwargs.get('eg_baseline_pool', 64)))
     saliency_map_generator.set_profiling(kwargs.get('profile_saliency', True))
     saliency_map_generator.reset_profile_stats()
 
@@ -177,24 +195,40 @@ def run_experiment(
     if not run_roar:
         print('Skipping ROAR (remove-and-retrain) step.')
     else:
-        # Step 3: Remove top 10% pixels and retrain to assess accuracy change.
-        # Each sign mode gets its own output directory so the positive and negative
-        # ROAR runs can live side by side without overwriting each other.
-        roar_dir = f'{model_path}/retrained' if roar_sign == 'abs' else f'{model_path}/retrained_{roar_sign}'
+        # Step 3: Remove the top-attributed pixels and retrain to assess accuracy change.
+        # Sign and removal share both go into the output directory name so runs with
+        # different settings live side by side instead of overwriting each other.
+        # Every sign is suffixed, 'abs' included: sharing one directory across removal
+        # shares would let train_and_evaluate_model reload the first run's
+        # features_cache.pt, silently reporting the first result for every later share.
+        percent_label = f'{roar_percent:g}'.replace('.', '_')
+        dir_prefix = 'keep' if roar_invert else 'retrained'
+        roar_dir = f'{model_path}/{dir_prefix}_{roar_sign}_p{percent_label}'
         sign_description = {
             'abs': 'highest-magnitude',
             'positive': 'highest positively attributed',
             'negative': 'highest negatively attributed',
+            'both': 'highest positively AND highest negatively attributed',
+            'posplusneg': 'all positively attributed plus the strongest negatively attributed',
+            'postop': 'highest positively attributed (ranked among positives)',
+            'negtop': 'highest negatively attributed (ranked among negatives)',
         }[roar_sign]
-        print(f'Removing top 10% {sign_description} pixels based on saliency maps...')
+        if roar_invert:
+            print(f'Keeping ONLY the top {roar_percent:g}% {sign_description} pixels '
+                  f'and removing everything else...')
+        else:
+            print(f'Removing top {roar_percent:g}% {sign_description} pixels based on saliency maps...')
 
         exclusion_masks = np.zeros_like(images, dtype='uint8')
         exclusion_masks[indices_train] = build_high_saliency_exclusion_masks(
-            images[indices_train], train_saliency_maps, percentile=90, sign=roar_sign)
+            images[indices_train], train_saliency_maps, percentile=roar_percentile,
+            sign=roar_sign, invert=roar_invert)
         exclusion_masks[indices_dev] = build_high_saliency_exclusion_masks(
-            images[indices_dev], dev_saliency_maps, percentile=90, sign=roar_sign)
+            images[indices_dev], dev_saliency_maps, percentile=roar_percentile,
+            sign=roar_sign, invert=roar_invert)
         test_exclusion_masks = build_high_saliency_exclusion_masks(
-            test_images, test_saliency_maps, percentile=90, sign=roar_sign)
+            test_images, test_saliency_maps, percentile=roar_percentile,
+            sign=roar_sign, invert=roar_invert)
         images_modified = images.copy()
         images_modified[exclusion_masks == 1] = 0
         test_images_modified = test_images.copy()
@@ -205,6 +239,16 @@ def run_experiment(
         # Save modified images to disk for inspection and reproducibility
         os.makedirs(f'{roar_dir}/modified_train_dev_images', exist_ok=True)
         os.makedirs(f'{roar_dir}/modified_test_images', exist_ok=True)
+        with open(f'{roar_dir}/roar_config.json', 'w') as f:
+            json.dump({
+                'roar_sign': roar_sign,
+                'roar_percent': roar_percent,
+                'roar_invert': roar_invert,
+                'percentile': roar_percentile,
+                'train_dev_pixels_removed': int(exclusion_masks.sum()),
+                'test_pixels_removed': int(test_exclusion_masks.sum()),
+                'test_pixels_total': int(test_exclusion_masks.size),
+            }, f, indent=2)
         np.save(f'{roar_dir}/train_dev_exclusion_masks.npy', exclusion_masks)
         np.save(f'{roar_dir}/test_exclusion_masks.npy', test_exclusion_masks)
         np.save(f'{roar_dir}/modified_train_dev_images.npy', images_modified_to_save)

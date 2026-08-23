@@ -433,6 +433,13 @@ def _saliency_selection_mask(saliency_map, percentile=90, sign='abs'):
             'abs'      - largest magnitude regardless of direction (original behaviour)
             'positive' - largest positive attributions (evidence for the prediction)
             'negative' - largest negative attributions (evidence against the prediction)
+            'both'     - union of the top share of positives and the top share of
+                         negatives, each ranked within its own sign
+            'posplusneg' - all positives plus the top share of negatives, so the
+                         positive set is fixed and only the negative share varies
+            'postop'   - top share of the positives, ranked among positives only
+            'negtop'   - top share of the negatives, ranked among negatives only
+                         (postop(n) union negtop(n) == both(n))
 
     Returns:
         Boolean mask with True at the selected pixels
@@ -452,6 +459,50 @@ def _saliency_selection_mask(saliency_map, percentile=90, sign='abs'):
         # (100 - percentile)% of the attributions are positive.
         threshold = np.percentile(saliency_map[valid], percentile)
         return valid & (saliency_map > 0) & (saliency_map >= threshold)
+
+    if sign == 'postop':
+        # Top share of the POSITIVES, ranked among positives only.
+        positives = saliency_map[valid & (saliency_map > 0)]
+        if not positives.size:
+            return np.zeros(saliency_map.shape, dtype=bool)
+        threshold = np.percentile(positives, percentile)
+        return valid & (saliency_map > 0) & (saliency_map >= threshold)
+
+    if sign == 'negtop':
+        # Top share of the NEGATIVES, ranked among negatives only, by magnitude.
+        negatives = saliency_map[valid & (saliency_map < 0)]
+        if not negatives.size:
+            return np.zeros(saliency_map.shape, dtype=bool)
+        threshold = np.percentile(np.abs(negatives), percentile)
+        return valid & (saliency_map < 0) & (np.abs(saliency_map) >= threshold)
+
+    if sign == 'posplusneg':
+        # Every positive attribution, plus the strongest (100 - percentile)% of the
+        # negatives. Holding the positive set at 100% makes the sweep a clean test of
+        # what negatives add on top of positives.
+        selected = saliency_map > 0
+        negatives = saliency_map[valid & (saliency_map < 0)]
+        if negatives.size:
+            negative_threshold = np.percentile(np.abs(negatives), percentile)
+            selected = selected | ((saliency_map < 0) & (np.abs(saliency_map) >= negative_threshold))
+        return valid & selected
+
+    if sign == 'both':
+        # Rank positives and negatives independently and keep the union, so each sign
+        # contributes the same share OF ITS OWN population. Ranking the two together
+        # (as 'abs' does) lets whichever sign carries larger magnitudes crowd the other
+        # out entirely; here they cannot compete.
+        selected = np.zeros(saliency_map.shape, dtype=bool)
+        positives = saliency_map[valid & (saliency_map > 0)]
+        if positives.size:
+            positive_threshold = np.percentile(positives, percentile)
+            selected |= (saliency_map > 0) & (saliency_map >= positive_threshold)
+        negatives = saliency_map[valid & (saliency_map < 0)]
+        if negatives.size:
+            # For negatives "most attributed" means most negative, i.e. largest magnitude.
+            negative_threshold = np.percentile(np.abs(negatives), percentile)
+            selected |= (saliency_map < 0) & (np.abs(saliency_map) >= negative_threshold)
+        return valid & selected
 
     if sign == 'negative':
         threshold = np.percentile(saliency_map[valid], 100 - percentile)
@@ -481,10 +532,20 @@ def remove_high_saliency_pixels(images, saliency_maps, percentile=90, sign='abs'
     return images_modified
 
 
-def build_high_saliency_exclusion_masks(images, saliency_maps, percentile=90, sign='abs'):
+def build_high_saliency_exclusion_masks(images, saliency_maps, percentile=90, sign='abs',
+                                       invert=False):
+    """Mask of pixels to remove.
+
+    With ``invert=False`` the selected (most-attributed) pixels are removed: the
+    standard ROAR direction. With ``invert=True`` everything *except* the selection is
+    removed, i.e. keep-and-retrain -- so ``sign='positive', percentile=0, invert=True``
+    keeps only strictly positive pixels and discards negatives and zero-attribution
+    background alike.
+    """
     exclusion_masks = np.zeros_like(images, dtype='uint8')
     for idx, saliency_map in enumerate(saliency_maps):
-        exclusion_masks[idx][_saliency_selection_mask(saliency_map, percentile, sign)] = 1
+        selected = _saliency_selection_mask(saliency_map, percentile, sign)
+        exclusion_masks[idx][~selected if invert else selected] = 1
     return exclusion_masks
 
 

@@ -43,6 +43,11 @@ if __name__ == '__main__':
                         help='Number of EG baselines whose Integrated Gradients are computed in a '
                              'single batched call. Higher = faster but more GPU memory; 1 disables '
                              'batching. Falls back to 1 automatically on out-of-memory.')
+    parser.add_argument('--ig-baseline', type=str, default='eg', choices=['eg', 'zero'],
+                        help='IG reference point: eg (Expected Gradients averaged over a pool '
+                             'of real training texture matrices, default) or zero (the '
+                             'all-zeros texture matrix). The zero matrix is singular for '
+                             'normalized radiomic features and may produce NaN attributions.')
     parser.add_argument('--completeness-sample', type=int, default=0,
                         help='Number of test images used for the completeness diagnostic (0 to skip).')
     parser.add_argument('--profile-saliency', action='store_true')
@@ -52,11 +57,23 @@ if __name__ == '__main__':
     parser.add_argument('--skip-roar', action='store_true',
                         help='Skip the ROAR (remove-top-saliency-pixels-and-retrain) step.')
     parser.add_argument('--roar-sign', type=str, default='abs',
-                        choices=['abs', 'positive', 'negative'],
+                        choices=['abs', 'positive', 'negative', 'both',
+                                 'posplusneg', 'postop', 'negtop'],
                         help='Which attributions the ROAR step removes: abs (highest magnitude, '
                              'default), positive (highest positively attributed pixels) or '
-                             'negative (highest negatively attributed pixels). The positive and '
-                             'negative runs write to retrained_positive/ and retrained_negative/.')
+                             'negative (highest negatively attributed pixels). Every sign writes '
+                             'to its own retrained_<sign>_p<percent>/ directory.')
+    parser.add_argument('--roar-percent', type=float, default=30,
+                        help='Share of the attributed pixels ROAR removes, in percent '
+                             '(default: 30). Ranked over the non-zero attributions, so 30 '
+                             'means the top 30%% of attributed pixels. 100 removes every '
+                             'attributed pixel of the chosen sign. Results go to '
+                             'retrained_<sign>_p<percent>/.')
+    parser.add_argument('--roar-invert', action='store_true',
+                        help='Keep-and-retrain: remove everything EXCEPT the selected pixels '
+                             'instead of removing the selection. Combined with --roar-sign '
+                             'positive --roar-percent 100 this keeps only positively '
+                             'attributed pixels. Results go to keep_<sign>_p<percent>/.')
     parser.add_argument('--roar-only', action='store_true',
                         help='Re-run only the ROAR step on top of an existing run: the base '
                              'model is loaded from its cached weights and the saliency maps '
@@ -98,6 +115,7 @@ if __name__ == '__main__':
                        saliency_batch_size=args.saliency_batch_size,
                        saliency_n_steps=args.saliency_n_steps,
                        attribution_mode=args.attribution_mode,
+                       ig_baseline=args.ig_baseline,
                        eg_samples=args.eg_samples,
                        eg_baseline_pool=args.eg_baseline_pool,
                        eg_baseline_chunk=args.eg_baseline_chunk,
@@ -106,5 +124,7 @@ if __name__ == '__main__':
                        run_saliency=not args.skip_saliency_generation,
                        run_roar=not args.skip_roar,
                        roar_sign=args.roar_sign,
+                       roar_percent=args.roar_percent,
+                       roar_invert=args.roar_invert,
                        roar_only=args.roar_only,
                        run_metrics=not args.skip_metrics)
