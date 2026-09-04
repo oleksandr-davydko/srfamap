@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from sklearn.metrics import matthews_corrcoef, f1_score, accuracy_score, classification_report
 from tqdm import tqdm
 
+from radiomics_saliency import config
 from radiomics_saliency.feature_extraction import generate_features
 from radiomics_saliency.models import get_model
 
@@ -77,7 +78,13 @@ class ModelTrainer:
                 texture_matrices = data.to(self.device).reshape(-1, data.shape[1])
                 label = torch.as_tensor(self.labels[i], dtype=torch.long, device=self.device).reshape(-1)
                 optimizer.zero_grad()
-                logits = F.softmax(self.model.forward(texture_matrices), dim=1)
+                # Raw logits, NOT softmax probabilities: CrossEntropyLoss applies its own
+                # log-softmax, so passing probabilities in squashed the gradient twice.
+                # That shallow gradient is what stopped deeper nets training at all -- an
+                # 8-layer MLP sat at MCC 0 for the whole patience window. argmax is
+                # unchanged by the monotone softmax, so the reported predictions are not
+                # affected by removing it; only the gradient is.
+                logits = self.model.forward(texture_matrices)
                 prediction = torch.argmax(logits, dim=1)
                 train_preds += prediction.type(torch.LongTensor).cpu().detach().numpy().tolist()
                 loss = criterion(logits, label)
@@ -113,7 +120,7 @@ class ModelTrainer:
             self.current_epoch = self.current_epoch + 1
         best_path = f'{self.storage_path}/weights.pth'
         if os.path.exists(best_path):
-            self.model.load_state_dict(torch.load(best_path))
+            self.model.load_state_dict(torch.load(best_path, map_location=self.device))
         else:
             # No epoch ever beat the initial metric. That happens when masking is severe
             # enough that the model collapses to a single class (MCC 0), and it is a real
@@ -142,10 +149,12 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
             os.path.exists(f'{model_path}/test_features_cache.pt') and
             os.path.exists(f'{model_path}/mean_cache.pt') and
             os.path.exists(f'{model_path}/std_cache.pt')):
-        features = torch.load(f'{model_path}/features_cache.pt')
-        test_features = torch.load(f'{model_path}/test_features_cache.pt')
-        m = torch.load(f'{model_path}/mean_cache.pt')
-        s = torch.load(f'{model_path}/std_cache.pt')
+        # Caches record the CUDA index they were saved from, so a cache written on a
+        # multi-GPU host fails to load elsewhere without an explicit map_location.
+        features = torch.load(f'{model_path}/features_cache.pt', map_location=device)
+        test_features = torch.load(f'{model_path}/test_features_cache.pt', map_location=device)
+        m = torch.load(f'{model_path}/mean_cache.pt', map_location=device)
+        s = torch.load(f'{model_path}/std_cache.pt', map_location=device)
     else:
         with torch.no_grad():
             features = generate_features(images, extraction_parameters, True, masks=masks)
@@ -172,11 +181,13 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
     model = get_model(model_type_name, device, feature_count, len(unique_labels))
     model.to(device).to(torch.float)
     model_trainer = ModelTrainer(model, device, features, labels, indices_train, indices_dev,
-                                 test_features, test_labels, model_path, 60)
+                                 test_features, test_labels, model_path,
+                                 config.train_batch_size)
 
     if not skip_training:
         model_trainer.train_model()
     else:
-        model_trainer.model.load_state_dict(torch.load(f'{model_path}/weights.pth'))
+        model_trainer.model.load_state_dict(
+            torch.load(f'{model_path}/weights.pth', map_location=device))
 
     return model, model_trainer, features, test_features, m, s

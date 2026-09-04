@@ -10,9 +10,11 @@ import numpy as np
 import torch
 from sklearn.model_selection import train_test_split
 
-from data.datasets import load_dataset_with_heldout_test
+from data.datasets import (load_dataset_with_heldout_test, official_train_size,
+                           subsample_loaded_dataset)
 from radiomics_saliency import config
 from radiomics_saliency.experiment import run_experiment
+from radiomics_saliency.pipeline.driver import run_single_step
 
 
 if __name__ == '__main__':
@@ -29,6 +31,49 @@ if __name__ == '__main__':
     parser.add_argument('-r', '--resultdir', type=str)
     parser.add_argument('-st', '--skiptraining', type=bool, default=False)
     parser.add_argument('-m', '--model', type=str)
+    parser.add_argument('--subsample', type=int, default=0,
+                        help='Keep only this many images in total (0 = all), drawn '
+                             'stratified by label with the train/dev and test proportion '
+                             'preserved. Feature extraction and IG both scale with image '
+                             'count, so this is the lever for turnaround on large '
+                             'datasets. Results are not comparable with full-data runs.')
+    parser.add_argument('--balance-labels', action='store_true',
+                        help='With --subsample, take an equal number of images per class '
+                             'instead of preserving the source distribution. Changes the '
+                             'task -- a class that is rare in the source is no longer rare '
+                             'in the subsample -- so metrics are not comparable with '
+                             'unbalanced runs.')
+    parser.add_argument('--pool-splits', action='store_true',
+                        help="Merge the dataset's shipped test split back into the pool "
+                             'and redraw the held-out set from all images (PneumoniaMNIST '
+                             'only). Use when the shipped test split is distributionally '
+                             'shifted. Mutually exclusive with --official-splits.')
+    parser.add_argument('--official-splits', action='store_true',
+                        help="Use the dataset's own published train/val/test division "
+                             'instead of resampling train/dev. For PneumoniaMNIST that is '
+                             '4708/524/624 exactly as distributed, which is the protocol '
+                             'published benchmarks are scored under. Only one split '
+                             'exists, so run a single iteration.')
+    parser.add_argument('--hidden-size', type=int, default=128,
+                        help='Width of every hidden layer of the MLP (default: 128). '
+                             'Lowering it constrains capacity. Cached base weights are '
+                             'architecture specific, so a run at a different width needs '
+                             'its own --resultdir and regenerates its own saliency maps.')
+    parser.add_argument('--hidden-layers', type=int, default=4,
+                        help='Number of hidden layers of the MLP (default: 4, the depth '
+                             'every existing result tree was trained at). Doubling it '
+                             'deepens the network at unchanged width. Cached base weights '
+                             'are architecture specific, so a run at a different depth '
+                             'needs its own --resultdir and regenerates its own saliency '
+                             'maps.')
+    parser.add_argument('--batch-size', type=int, default=60,
+                        help='Mini-batch size for base training and for every ROAR/KAR '
+                             'retrain (default: 60, what the result trees up to 18_08_2026 '
+                             'used). Lower it for deep models: at 60 an 8-layer MLP gets '
+                             'only ~7 updates per epoch on liver and still collapses to '
+                             'MCC 0 in 4 of 6 runs, while at 16 it trains reliably. Both '
+                             'arms of a depth comparison must share one value, or depth '
+                             'and batch size are confounded.')
     parser.add_argument('--saliency-batch-size', type=int, default=4)
     parser.add_argument('--saliency-n-steps', type=int, default=32)
     parser.add_argument('--attribution-mode', type=str, default='pairwise',
@@ -56,13 +101,48 @@ if __name__ == '__main__':
                              'from a previous run (required if ROAR or metrics steps are enabled).')
     parser.add_argument('--skip-roar', action='store_true',
                         help='Skip the ROAR (remove-top-saliency-pixels-and-retrain) step.')
-    parser.add_argument('--roar-sign', type=str, default='abs',
-                        choices=['abs', 'positive', 'negative', 'both',
-                                 'posplusneg', 'postop', 'negtop'],
-                        help='Which attributions the ROAR step removes: abs (highest magnitude, '
-                             'default), positive (highest positively attributed pixels) or '
-                             'negative (highest negatively attributed pixels). Every sign writes '
-                             'to its own retrained_<sign>_p<percent>/ directory.')
+    parser.add_argument('--roar-sign', type=str, default='postop',
+                        choices=['postop', 'random-control', 'least-attributed', 'both'],
+                        help="Which pixels the ROAR/KAR selection targets: postop (top "
+                             "share of the positives, default -- the primary strategy), "
+                             "random-control (size-matched random tissue draw, the "
+                             "baseline postop must beat), least-attributed (the map's own "
+                             "bottom-ranked tissue pixels, same count as postop), or both "
+                             "(union of postop and its negative-side counterpart -- keeps "
+                             "roughly twice the pixels, NOT count-matched with the other "
+                             "three). Earlier exploratory modes (abs, positive, negative, "
+                             "posplusneg, random-nonpositive, random-unattributed, "
+                             "positive-minus-top) were never part of a reported result and "
+                             "have been removed; see Radiomics-ROAR-Methodology.md section "
+                             "4. Every sign writes to its own retrained_<sign>_p<percent>/ "
+                             "directory.")
+    parser.add_argument('--roar-map', type=str, default='saliency',
+                        choices=['saliency', 'activation'],
+                        help='Which explanation the ROAR selection ranks: saliency (the '
+                             'Integrated-Gradients attribution maps, default) or activation '
+                             '(the radiomic feature activation maps, RFAM). Everything else '
+                             'about the run is identical, so the two are directly comparable. '
+                             'Activation runs write to <prefix>_rfam<rank>_<sign>_p<percent>/ '
+                             'and build train/dev RFAM caches on first use. NOTE that an RFAM '
+                             'holds feature VALUES, not signed attributions, and is '
+                             'non-negative for most features: the negative-side half of '
+                             '"both" (internally, negtop) selects nothing, so both '
+                             'degenerates to postop.')
+    parser.add_argument('--activation-rank', type=int, default=1, choices=[1, 2, 3],
+                        help='With --roar-map activation, which of the top-3 attributed '
+                             "features' activation maps to rank on (1 = the single most "
+                             'attributed feature, default). Caches always hold all three, so '
+                             'switching rank costs no recomputation.')
+    parser.add_argument('--activation-bin-width', type=float, default=5,
+                        help='Grey-level bin width for the voxel-based extraction behind the '
+                             "activation maps (default: 5). PyRadiomics' own default of 25 "
+                             'leaves ~10 levels on an 8-bit image and typically one level per '
+                             'kernel, which collapses every texture feature to a constant and '
+                             'makes the map unrankable. Raise only with a reason.')
+    parser.add_argument('--activation-kernel-radius', type=int, default=3,
+                        help='Kernel radius for the voxel-based extraction behind the activation '
+                             'maps (default: 3). A radius of 1 returns a map narrower than the '
+                             'image, which is then padded back and lands misaligned.')
     parser.add_argument('--roar-percent', type=float, default=30,
                         help='Share of the attributed pixels ROAR removes, in percent '
                              '(default: 30). Ranked over the non-zero attributions, so 30 '
@@ -72,21 +152,51 @@ if __name__ == '__main__':
     parser.add_argument('--roar-invert', action='store_true',
                         help='Keep-and-retrain: remove everything EXCEPT the selected pixels '
                              'instead of removing the selection. Combined with --roar-sign '
-                             'positive --roar-percent 100 this keeps only positively '
+                             'postop --roar-percent 100 this keeps only positively '
                              'attributed pixels. Results go to keep_<sign>_p<percent>/.')
     parser.add_argument('--roar-only', action='store_true',
                         help='Re-run only the ROAR step on top of an existing run: the base '
-                             'model is loaded from its cached weights and the saliency maps '
-                             'from their cache, and the activation-map/visualization/faithfulness '
+                             'model is loaded from its cached weights and the ranking maps '
+                             '(see --roar-map) from their cache, and the '
+                             'visualization/faithfulness '
                              'metrics are skipped. Implies --skip-saliency-generation and '
                              '--skip-metrics. Useful for evaluating another --roar-sign.')
     parser.add_argument('--skip-metrics', action='store_true',
                         help='Skip activation map generation, visualization, and faithfulness '
                              'metric computation.')
+    parser.add_argument('--step', type=str, default=None,
+                        choices=['features', 'train', 'saliency', 'rfam', 'metrics', 'roar', 'kar'],
+                        help='Run only this pipeline step against an existing --resultdir '
+                             'model_path instead of the full pipeline, loading whatever that '
+                             'step needs from cache (an existing base model for every step '
+                             'except features/train). Useful for ad-hoc single-condition '
+                             're-runs without recomputing everything upstream.')
     args = parser.parse_args()
     config.device = torch.device(f'cuda:{args.device}')
+    config.mlp_hidden_size = args.hidden_size
+    config.mlp_hidden_layers = args.hidden_layers
+    config.train_batch_size = args.batch_size
+    config.activation_bin_width = args.activation_bin_width
+    config.activation_kernel_radius = args.activation_kernel_radius
+    if args.pool_splits and args.official_splits:
+        raise ValueError('--pool-splits and --official-splits are mutually exclusive: '
+                         'pooling discards the shipped division that --official-splits '
+                         'reproduces.')
     train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels, heldout_test_ids = \
-        load_dataset_with_heldout_test(args.datasetname, args.datapath)
+        load_dataset_with_heldout_test(args.datasetname, args.datapath,
+                                       pool_splits=args.pool_splits)
+    if args.subsample:
+        train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels, \
+            heldout_test_ids = subsample_loaded_dataset(
+                train_dev_images, train_dev_labels, heldout_test_images,
+                heldout_test_labels, heldout_test_ids, args.subsample,
+                balance=args.balance_labels)
+        counts = np.bincount(train_dev_labels.reshape(-1))
+        print(f'subsampled to {args.subsample} '
+              f'(balanced={args.balance_labels}): '
+              f'train_dev={train_dev_images.shape[0]} '
+              f'test={heldout_test_images.shape[0]} '
+              f'train_dev per class={counts.tolist()}')
     print(train_dev_images.shape)
     print(train_dev_labels.shape)
     print(heldout_test_images.shape)
@@ -97,34 +207,58 @@ if __name__ == '__main__':
     # Create one held-out test set, then resplit only the train/dev pool per iteration.
     for iteration in range(args.begin, args.end):
         train_dev_indices = np.arange(train_dev_images.shape[0])
-        indices_train, indices_dev, _, _ = train_test_split(
-            train_dev_indices, train_dev_labels,
-            test_size=dev_size_within_train_dev,
-            random_state=iteration,
-            stratify=train_dev_labels.reshape(-1)
-        )
+        if args.official_splits:
+            # train_dev_images is the dataset's train split followed by its val split,
+            # so the published boundary is a straight cut rather than a resample.
+            n_train = official_train_size(args.datasetname)
+            if n_train is None:
+                raise ValueError(
+                    f'--official-splits is not defined for dataset {args.datasetname}')
+            indices_train = train_dev_indices[:n_train]
+            indices_dev = train_dev_indices[n_train:]
+            print(f'official splits: train={indices_train.size} dev={indices_dev.size} '
+                  f'test={heldout_test_images.shape[0]}')
+        else:
+            indices_train, indices_dev, _, _ = train_test_split(
+                train_dev_indices, train_dev_labels,
+                test_size=dev_size_within_train_dev,
+                random_state=iteration,
+                stratify=train_dev_labels.reshape(-1)
+            )
 
         result_dir = f'{args.resultdir}/{iteration}'
         os.makedirs(result_dir, exist_ok=True)
 
-        run_experiment(train_dev_images, train_dev_labels, indices_train, indices_dev,
-                       heldout_test_images, heldout_test_labels, config.device,
-                       result_dir, test_ids=heldout_test_ids,
-                       alpha=args.alpha, delta=args.delta, omit_zeros=args.omitzeros,
-                       skip_training=args.skiptraining, model_type_name=args.model,
-                       saliency_batch_size=args.saliency_batch_size,
-                       saliency_n_steps=args.saliency_n_steps,
-                       attribution_mode=args.attribution_mode,
-                       ig_baseline=args.ig_baseline,
-                       eg_samples=args.eg_samples,
-                       eg_baseline_pool=args.eg_baseline_pool,
-                       eg_baseline_chunk=args.eg_baseline_chunk,
-                       completeness_sample=args.completeness_sample,
-                       profile_saliency=args.profile_saliency,
-                       run_saliency=not args.skip_saliency_generation,
-                       run_roar=not args.skip_roar,
-                       roar_sign=args.roar_sign,
-                       roar_percent=args.roar_percent,
-                       roar_invert=args.roar_invert,
-                       roar_only=args.roar_only,
-                       run_metrics=not args.skip_metrics)
+        common_kwargs = dict(
+            test_ids=heldout_test_ids,
+            alpha=args.alpha, delta=args.delta, omit_zeros=args.omitzeros,
+            skip_training=args.skiptraining, model_type_name=args.model,
+            saliency_batch_size=args.saliency_batch_size,
+            saliency_n_steps=args.saliency_n_steps,
+            attribution_mode=args.attribution_mode,
+            ig_baseline=args.ig_baseline,
+            eg_samples=args.eg_samples,
+            eg_baseline_pool=args.eg_baseline_pool,
+            eg_baseline_chunk=args.eg_baseline_chunk,
+            completeness_sample=args.completeness_sample,
+            profile_saliency=args.profile_saliency,
+            run_saliency=not args.skip_saliency_generation,
+            run_roar=not args.skip_roar,
+            roar_sign=args.roar_sign,
+            roar_map=args.roar_map,
+            activation_rank=args.activation_rank,
+            roar_percent=args.roar_percent,
+            roar_invert=args.roar_invert,
+            random_seed=iteration,
+            roar_only=args.roar_only,
+            run_metrics=not args.skip_metrics)
+
+        if args.step:
+            run_single_step(args.step, train_dev_images, train_dev_labels,
+                            indices_train, indices_dev, heldout_test_images,
+                            heldout_test_labels, config.device, result_dir,
+                            **common_kwargs)
+        else:
+            run_experiment(train_dev_images, train_dev_labels, indices_train, indices_dev,
+                           heldout_test_images, heldout_test_labels, config.device,
+                           result_dir, **common_kwargs)

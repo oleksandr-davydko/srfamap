@@ -1,10 +1,56 @@
 """Shared mutable runtime state for the experiment pipeline.
 
-``device`` and ``image_max_width`` are set once by the CLI entrypoint and
-read from other modules at call time, so import this module (``from
-radiomics_saliency import config``) rather than importing the attributes
+``device``, ``image_max_width``, ``mlp_hidden_size`` and ``mlp_hidden_layers`` are set
+once by the CLI entrypoint and read from other modules at call time, so import this module
+(``from radiomics_saliency import config``) rather than importing the attributes
 directly.
 """
 
 device = None
 image_max_width = 64
+
+# Width of every hidden layer of StatisticalRadiomicMLP. Lowering it constrains model
+# capacity, which is the point of a capacity check: base weights are architecture
+# specific, so a run at a different width needs its own result tree and its own
+# saliency maps rather than reusing a 128-wide run's cache.
+mlp_hidden_size = 128
+
+# Number of hidden layers of StatisticalRadiomicMLP. 4 is the architecture every existing
+# result tree was trained under; raising it deepens the net without changing its width.
+# Like the width, this is baked into the cached weights, so a run at a different depth
+# needs its own result tree and its own saliency maps.
+mlp_hidden_layers = 4
+
+# Mini-batch size for base training AND for every ROAR/KAR retrain, so a run is internally
+# consistent. 60 is what the result trees up to 18_08_2026 were trained at; it is NOT a
+# free parameter to tune per condition, because the retrain protocol has to match the base.
+#
+# Depth interacts with it, and the interaction survives the double-softmax fix. Measured on
+# liver split 0 under the corrected raw-logit loss: a 64-wide 8-layer MLP still collapses
+# to MCC 0 in 4 of 6 runs at batch 60, because ~467 training images give only ~7 updates
+# per epoch and the patience-40 window closes before it escapes. At batch 16 (~29 updates
+# per epoch) the same architecture reaches dev MCC 0.972-1.000 in 6 of 6 runs. Depth 4 is
+# stable at either. So a deep run needs this lowered, and both arms of a depth comparison
+# must then share one value or depth and batch size are confounded.
+train_batch_size = 60
+
+# Voxel-based extraction settings for the radiomic feature activation maps (RFAM).
+#
+# These are NOT free parameters -- PyRadiomics' defaults make the maps degenerate on
+# 8-bit greyscale medical images. At the default binWidth of 25 a 0-255 image discretises
+# to ~10 grey levels globally and typically ONE level inside a local kernel, so every
+# texture feature evaluates to the same value everywhere: measured on liver split 0, 39 of
+# 83 test maps were entirely empty and the live ones carried a median of 4 distinct values
+# (half of them 2 or fewer, several exactly 1). A map with one distinct value ranks no
+# pixel above another, so a ROAR/KAR selection over it measures tie-breaking order rather
+# than attribution.
+#
+# binWidth 5 gives ~51 levels and restores a graded map (29,430 distinct values of 30,118
+# pixels on the same image), and revives the seven features -- glcm MCC, ClusterShade,
+# ClusterProminence, DifferenceVariance and ngtdm Strength, Busyness, Complexity -- that
+# produce no voxel map at all at the coarser binning.
+activation_bin_width = 5
+# kernelRadius 1 returns a map narrower than the image (256x254 observed), which then goes
+# through the bounding-box padding branch and lands misaligned with the source pixels. 3
+# returns a full-size map.
+activation_kernel_radius = 3

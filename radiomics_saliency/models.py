@@ -73,9 +73,14 @@ class RadiomicsMLPExplanationWrapper(torch.nn.Module):
         return self.model(features)
 
 
-def get_model(model_type_name: str, device, input_size, n_classes=2):
+def get_model(model_type_name: str, device, input_size, n_classes=2, hidden_size=None,
+              hidden_layers=None):
     if model_type_name == 'mlp':
-        return StatisticalRadiomicMLP(device, input_size, n_classes)
+        # Falls back to the configured width/depth so every call site picks up
+        # --hidden-size / --hidden-layers without having to pass them explicitly.
+        width = config.mlp_hidden_size if hidden_size is None else hidden_size
+        depth = config.mlp_hidden_layers if hidden_layers is None else hidden_layers
+        return StatisticalRadiomicMLP(device, input_size, n_classes, width, depth)
     elif model_type_name == 'transformer':
         return StatisticalRadiomicTransformer(device, 175)
 

@@ -1,0 +1,305 @@
+"""Compose the 7 steps into the full pipeline (``run_pipeline``, replacing the old
+monolithic ``experiment.run_experiment``) or run just one against an existing
+``model_path`` (``run_single_step``, backing the CLI's ``--step`` flag).
+
+This module owns every cross-step decision that the individual step files must not make
+themselves, per the "method agnostic" design: which explanation source (saliency vs a
+specific RFAM rank) ROAR/KAR ranks on, which RFAM ranks each split actually needs, and
+the skip-flag -> which-steps-run logic that used to be a chain of early returns inside
+``run_experiment``.
+"""
+import os
+
+import numpy as np
+
+from radiomics_saliency.pipeline import router
+from radiomics_saliency.steps import features as features_step
+from radiomics_saliency.steps import rfam as rfam_step
+from radiomics_saliency.steps import saliency as saliency_step
+from radiomics_saliency.steps.rfam import MAX_ACTIVATION_RANK
+from radiomics_saliency.steps.roar_kar_core import VALID_ROAR_SIGNS
+from radiomics_saliency.steps.saliency import _load_cached_saliency_maps
+
+
+def _validate_square(images, test_images):
+    # The texture-matrix and saliency-map routines key every column dimension off a
+    # single width and several Rust routines assume height == width; non-square images
+    # would silently mis-shape or panic deep in the extension. Fail loudly and early.
+    for name, batch in (('train/dev', images), ('test', test_images)):
+        if batch.shape[1] != batch.shape[2]:
+            raise ValueError(
+                f'{name} images must be square (height == width); got '
+                f'{batch.shape[1]}x{batch.shape[2]}. The radiomics pipeline is square-only.')
+
+
+def _ranking_source(model_path, roar_map, activation_rank, saliency_maps, rfam_maps):
+    """Decide which explanation array ROAR/KAR ranks on. This is the ONLY place the
+    saliency-vs-RFAM branch is made -- roar_kar_core.py never sees it."""
+    if roar_map == 'saliency':
+        paths = {s: f'{model_path}/maps/{s}_saliency_raw.npy' for s in ('train', 'dev', 'test')}
+        maps = {'train': saliency_maps[0], 'dev': saliency_maps[1], 'test': saliency_maps[2]}
+        return paths, maps
+    paths = {s: rfam_step.rank_file_path(model_path, s, activation_rank) for s in ('train', 'dev', 'test')}
+    maps = {
+        'train': rfam_maps['train'].get(activation_rank),
+        'dev': rfam_maps['dev'].get(activation_rank),
+        'test': rfam_maps['test'].get(activation_rank),
+    }
+    return paths, maps
+
+
+def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarray,
+                 indices_dev: np.ndarray, test_images: np.ndarray, test_labels: np.ndarray,
+                 device, model_path: str, **kwargs):
+    """Same signature and behavior as the old experiment.run_experiment."""
+    _validate_square(images, test_images)
+    image_max_width = images.shape[1]
+
+    test_ids = kwargs.pop('test_ids', None)
+    run_saliency = kwargs.pop('run_saliency', True)
+    run_roar = kwargs.pop('run_roar', True)
+    roar_sign = kwargs.pop('roar_sign', 'postop')
+    if roar_sign not in VALID_ROAR_SIGNS:
+        raise ValueError(
+            f"roar_sign must be one of {', '.join(VALID_ROAR_SIGNS)}; got '{roar_sign}'.")
+    roar_percent = float(kwargs.pop('roar_percent', 30))
+    if not 0 < roar_percent <= 100:
+        raise ValueError(f'roar_percent must be in (0, 100]; got {roar_percent}.')
+    roar_invert = bool(kwargs.pop('roar_invert', False))
+    roar_map = kwargs.pop('roar_map', 'saliency')
+    if roar_map not in ('saliency', 'activation'):
+        raise ValueError(f"roar_map must be 'saliency' or 'activation'; got '{roar_map}'.")
+    activation_rank = int(kwargs.pop('activation_rank', 1))
+    if not 1 <= activation_rank <= MAX_ACTIVATION_RANK:
+        raise ValueError(
+            f'activation_rank must be in 1..{MAX_ACTIVATION_RANK}; got {activation_rank}.')
+    random_seed = int(kwargs.pop('random_seed', 0))
+    run_metrics = kwargs.pop('run_metrics', True)
+    # ROAR-only mode: re-run just the remove-and-retrain step on top of an existing run.
+    # The base model is loaded from its cached weights and the ranking maps from their
+    # cache, so nothing about the explanations is recomputed; only retraining runs.
+    roar_only = kwargs.pop('roar_only', False)
+    if roar_only:
+        run_roar = True
+        run_saliency = False
+        run_metrics = False
+
+    extraction_parameters = features_step.build_extraction_parameters(image_max_width)
+    unique_labels = np.unique(np.concatenate([
+        np.asarray(labels).reshape(-1), np.asarray(test_labels).reshape(-1)]))
+
+    # Step 2: train the base model (or reuse the cached one in ROAR-only mode).
+    skip_base_training = bool(kwargs['skip_training']) or roar_only
+    if roar_only:
+        base_weights_path = f'{model_path}/weights.pth'
+        if not os.path.exists(base_weights_path):
+            raise FileNotFoundError(
+                f'ROAR-only mode needs the base model from a previous run, but '
+                f'{base_weights_path} does not exist. Run the full pipeline once first.')
+        print('ROAR-only mode: loading the cached base model instead of retraining it...')
+    else:
+        print('Training initial model...')
+    model, model_trainer, model_features, test_features, m, s = router.dispatch(
+        'train', images=images, labels=labels, indices_train=indices_train,
+        indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
+        device=device, model_path=model_path, extraction_parameters=extraction_parameters,
+        unique_labels=unique_labels, skip_training=skip_base_training,
+        model_type_name=kwargs['model_type_name'])
+    feature_count = model_features.shape[1]
+
+    if not (run_saliency or run_roar or run_metrics):
+        print('Skipping saliency generation, ROAR, and metrics steps as requested.')
+        return
+
+    # An activation-map ROAR run never reads or computes a saliency map. Loading the
+    # cache anyway would make a ~120MB file a hard requirement for a run that does not
+    # use it, and building the Expected-Gradients pool would extract texture matrices
+    # for nothing.
+    needs_saliency_maps = run_saliency or run_metrics or (run_roar and roar_map == 'saliency')
+    computes_attributions = run_saliency or run_metrics
+
+    saliency_map_generator = saliency_step.build_generator(
+        model, extraction_parameters, m, s, device, images[indices_train],
+        computes_attributions=computes_attributions, **kwargs)
+
+    predicted_labels_train, _, _ = model_trainer.eval_model_by_indices(indices_train)
+    predicted_labels_dev, _, _ = model_trainer.eval_model_by_indices(indices_dev)
+    predicted_labels_test, _, _ = model_trainer.eval_test_model()
+
+    # Per-feature medians of the standardised training features. RFAM generation and
+    # the metrics step both need them, so they are computed once here.
+    medians, _ = model_features[indices_train].median(dim=0)
+
+    train_maps, dev_maps, test_maps = saliency_step.run(
+        images[indices_train], images[indices_dev], test_images,
+        predicted_labels_train, predicted_labels_dev, predicted_labels_test,
+        saliency_map_generator, model_path,
+        run_saliency=run_saliency, needs_saliency_maps=needs_saliency_maps,
+        skip_reason=(f'Skipping saliency maps entirely: ROAR ranks the {roar_map} maps '
+                    f'and the metrics step is off.'),
+        **kwargs)
+
+    if not (run_roar or run_metrics):
+        print('Skipping ROAR and metrics steps as requested.')
+        return
+
+    # Step 4: RFAM. Train/dev are only needed when ROAR/KAR ranks on activation maps;
+    # test is needed for that AND for metrics (which always wants ranks 1..3).
+    wants_activation_ranking = run_roar and roar_map == 'activation'
+    ranks_train = {activation_rank} if wants_activation_ranking else set()
+    ranks_dev = {activation_rank} if wants_activation_ranking else set()
+    ranks_test = (({activation_rank} if wants_activation_ranking else set())
+                 | ({1, 2, 3} if run_metrics else set()))
+    rfam_maps = router.dispatch(
+        'rfam', images_train=images[indices_train], images_dev=images[indices_dev],
+        images_test=test_images, features_train=model_features[indices_train],
+        features_dev=model_features[indices_dev], features_test=test_features,
+        predicted_labels_train=predicted_labels_train, predicted_labels_dev=predicted_labels_dev,
+        predicted_labels_test=predicted_labels_test, medians=medians,
+        saliency_map_generator=saliency_map_generator, model_path=model_path,
+        ranks_train=ranks_train, ranks_dev=ranks_dev, ranks_test=ranks_test, ids_test=test_ids)
+
+    if not run_roar:
+        print('Skipping ROAR (remove-and-retrain) step.')
+    else:
+        ranking_map_paths, ranking_maps = _ranking_source(
+            model_path, roar_map, activation_rank,
+            (train_maps, dev_maps, test_maps), rfam_maps)
+        router.dispatch(
+            'kar' if roar_invert else 'roar',
+            images=images, labels=labels, indices_train=indices_train,
+            indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
+            device=device, model_path=model_path, extraction_parameters=extraction_parameters,
+            unique_labels=unique_labels, feature_count=feature_count,
+            ranking_map_paths=ranking_map_paths, ranking_maps=ranking_maps,
+            roar_sign=roar_sign, roar_percent=roar_percent, roar_invert=roar_invert,
+            roar_map=roar_map, activation_rank=activation_rank, random_seed=random_seed,
+            skip_training=kwargs['skip_training'], model_type_name=kwargs['model_type_name'],
+            roar_only=roar_only)
+
+    if not run_metrics:
+        print('Skipping activation map, visualization, and metrics steps.')
+        return
+
+    router.dispatch(
+        'metrics', test_images=test_images, test_labels=test_labels, test_ids=test_ids,
+        test_saliency_maps=test_maps, rfam_test_maps=rfam_maps['test'],
+        predicted_labels_test=predicted_labels_test, test_features=test_features,
+        medians=medians, saliency_map_generator=saliency_map_generator,
+        extraction_parameters=extraction_parameters, model_path=model_path)
+
+
+def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
+                    indices_train: np.ndarray, indices_dev: np.ndarray,
+                    test_images: np.ndarray, test_labels: np.ndarray, device,
+                    model_path: str, **kwargs):
+    """Run just one named step against an existing model_path, loading whatever that
+    step needs from disk/cache instead of recomputing the earlier steps. Backs
+    `--step <name>`.
+
+    Every step except 'features'/'train' needs an already-trained base model at
+    model_path (weights.pth + feature caches) -- it is loaded with skip_training=True,
+    never retrained, regardless of the caller's --skiptraining flag.
+    """
+    _validate_square(images, test_images)
+    extraction_parameters = features_step.build_extraction_parameters(images.shape[1])
+    if step_name == 'features':
+        return extraction_parameters
+
+    unique_labels = np.unique(np.concatenate([
+        np.asarray(labels).reshape(-1), np.asarray(test_labels).reshape(-1)]))
+
+    if step_name == 'train':
+        return router.dispatch(
+            'train', images=images, labels=labels, indices_train=indices_train,
+            indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
+            device=device, model_path=model_path, extraction_parameters=extraction_parameters,
+            unique_labels=unique_labels, skip_training=bool(kwargs.get('skip_training', False)),
+            model_type_name=kwargs['model_type_name'])
+
+    model, model_trainer, model_features, test_features, m, s = router.dispatch(
+        'train', images=images, labels=labels, indices_train=indices_train,
+        indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
+        device=device, model_path=model_path, extraction_parameters=extraction_parameters,
+        unique_labels=unique_labels, skip_training=True,
+        model_type_name=kwargs['model_type_name'])
+    feature_count = model_features.shape[1]
+    predicted_labels_train, _, _ = model_trainer.eval_model_by_indices(indices_train)
+    predicted_labels_dev, _, _ = model_trainer.eval_model_by_indices(indices_dev)
+    predicted_labels_test, _, _ = model_trainer.eval_test_model()
+    medians, _ = model_features[indices_train].median(dim=0)
+    saliency_map_generator = saliency_step.build_generator(
+        model, extraction_parameters, m, s, device, images[indices_train],
+        computes_attributions=(step_name in ('saliency', 'rfam', 'metrics')), **kwargs)
+
+    if step_name == 'saliency':
+        return router.dispatch(
+            'saliency', images_train=images[indices_train], images_dev=images[indices_dev],
+            images_test=test_images, predicted_labels_train=predicted_labels_train,
+            predicted_labels_dev=predicted_labels_dev, predicted_labels_test=predicted_labels_test,
+            saliency_map_generator=saliency_map_generator, model_path=model_path,
+            run_saliency=True, needs_saliency_maps=True, **kwargs)
+
+    if step_name == 'rfam':
+        rank = int(kwargs.get('activation_rank', 1))
+        return router.dispatch(
+            'rfam', images_train=images[indices_train], images_dev=images[indices_dev],
+            images_test=test_images, features_train=model_features[indices_train],
+            features_dev=model_features[indices_dev], features_test=test_features,
+            predicted_labels_train=predicted_labels_train, predicted_labels_dev=predicted_labels_dev,
+            predicted_labels_test=predicted_labels_test, medians=medians,
+            saliency_map_generator=saliency_map_generator, model_path=model_path,
+            ranks_train={rank}, ranks_dev={rank}, ranks_test={1, 2, 3},
+            ids_test=kwargs.get('test_ids'))
+
+    if step_name == 'metrics':
+        rfam_test_maps = router.dispatch(
+            'rfam', images_train=images[indices_train], images_dev=images[indices_dev],
+            images_test=test_images, features_train=model_features[indices_train],
+            features_dev=model_features[indices_dev], features_test=test_features,
+            predicted_labels_train=predicted_labels_train, predicted_labels_dev=predicted_labels_dev,
+            predicted_labels_test=predicted_labels_test, medians=medians,
+            saliency_map_generator=saliency_map_generator, model_path=model_path,
+            ranks_train=set(), ranks_dev=set(), ranks_test={1, 2, 3},
+            ids_test=kwargs.get('test_ids'))['test']
+        test_saliency_maps = _load_cached_saliency_maps(
+            f'{model_path}/maps/test_saliency_raw.npy', 'Test saliency maps')
+        return router.dispatch(
+            'metrics', test_images=test_images, test_labels=test_labels,
+            test_ids=kwargs.get('test_ids'), test_saliency_maps=test_saliency_maps,
+            rfam_test_maps=rfam_test_maps, predicted_labels_test=predicted_labels_test,
+            test_features=test_features, medians=medians,
+            saliency_map_generator=saliency_map_generator,
+            extraction_parameters=extraction_parameters, model_path=model_path)
+
+    if step_name in ('roar', 'kar'):
+        # The step NAME decides the direction (roar.py/kar.py force roar_invert
+        # themselves); --roar-invert has no effect here and is not read below, so warn
+        # if the caller passed one that disagrees with the step they asked for.
+        wants_invert = step_name == 'kar'
+        if bool(kwargs.get('roar_invert', False)) != wants_invert:
+            print(f"NOTE: --step {step_name} always runs in "
+                  f"{'keep-and-retrain' if wants_invert else 'remove-and-retrain'} "
+                  f"direction; the --roar-invert flag is ignored in single-step mode.")
+        roar_map = kwargs.get('roar_map', 'saliency')
+        activation_rank = int(kwargs.get('activation_rank', 1))
+        if not 1 <= activation_rank <= MAX_ACTIVATION_RANK:
+            raise ValueError(
+                f'activation_rank must be in 1..{MAX_ACTIVATION_RANK}; got {activation_rank}.')
+        if roar_map == 'saliency':
+            ranking_map_paths = {s: f'{model_path}/maps/{s}_saliency_raw.npy' for s in ('train', 'dev', 'test')}
+        else:
+            ranking_map_paths = {s: rfam_step.rank_file_path(model_path, s, activation_rank)
+                                 for s in ('train', 'dev', 'test')}
+        return router.dispatch(
+            step_name, images=images, labels=labels, indices_train=indices_train,
+            indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
+            device=device, model_path=model_path, extraction_parameters=extraction_parameters,
+            unique_labels=unique_labels, feature_count=feature_count,
+            ranking_map_paths=ranking_map_paths,
+            roar_sign=kwargs.get('roar_sign', 'postop'), roar_percent=float(kwargs.get('roar_percent', 30)),
+            roar_map=roar_map, activation_rank=activation_rank,
+            random_seed=int(kwargs.get('random_seed', 0)), skip_training=True,
+            model_type_name=kwargs['model_type_name'], roar_only=True)
+
+    raise ValueError(f"Unhandled step '{step_name}' in run_single_step.")
