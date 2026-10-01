@@ -50,6 +50,28 @@ def build_generator(model, extraction_parameters, m, s, device, images_train, *,
     return saliency_map_generator
 
 
+def summarize_completeness(records):
+    """Robust summary of per-image completeness records. The mean relative error is kept
+    under its original key for continuity, but it can be dominated by a single image whose
+    reference g(x) - g(baseline) is near zero, so the median, upper quantiles, threshold
+    shares and the absolute error are reported alongside it."""
+    relative = np.array([r['relative_error'] for r in records], dtype=float)
+    absolute = np.array([r['absolute_error'] for r in records], dtype=float)
+    finite = relative[np.isfinite(relative)]
+    stat = lambda f, a: float(f(a)) if a.size else float('nan')
+    return {
+        'mean_relative_completeness_error': stat(np.mean, finite),
+        'median_relative_error': stat(np.median, finite),
+        'p90_relative_error': stat(lambda a: np.percentile(a, 90), finite),
+        'max_relative_error': stat(np.max, finite),
+        'share_relative_error_above_0.1': stat(lambda a: np.mean(a > 0.1), finite),
+        'share_relative_error_above_1': stat(lambda a: np.mean(a > 1.0), finite),
+        'median_absolute_error': stat(np.median, absolute[np.isfinite(absolute)]),
+        'non_finite_images': int(sum(not (np.isfinite(r['relative_error']) and r['attributions_finite'])
+                                     for r in records)),
+    }
+
+
 def _load_cached_saliency_maps(cache_path: str, description: str):
     if not os.path.exists(cache_path):
         raise FileNotFoundError(
@@ -94,20 +116,26 @@ def run(images_train, images_dev, images_test,
 
     # Completeness diagnostic: how well the attributions satisfy the IG identity
     # sum(A) == g(x) - mean_baseline g(baseline) for the configured target scalar.
+    # The first ``completeness_sample`` test images are checked; ``index`` in each per-image
+    # record is the position in the test set (and in test_saliency_raw.npy).
     completeness_sample = min(int(kwargs.get('completeness_sample', 16)), images_test.shape[0])
     if completeness_sample > 0:
-        completeness_error = saliency_map_generator.compute_completeness(
+        records = saliency_map_generator.compute_completeness(
             images_test[:completeness_sample], predicted_labels_test[:completeness_sample])
-        print(f'Mean relative completeness error: {completeness_error:.4f} '
+        summary = summarize_completeness(records)
+        print(f'Completeness error over {completeness_sample} test images: relative median '
+              f'{summary["median_relative_error"]:.4f}, mean {summary["mean_relative_completeness_error"]:.4f}, '
+              f'p90 {summary["p90_relative_error"]:.4f}; absolute median {summary["median_absolute_error"]:.4g} '
               f'(mode={saliency_map_generator.attribution_mode}, n_steps={saliency_map_generator.default_n_steps}, '
               f'eg_samples={saliency_map_generator.eg_samples})')
         with open(f'{model_path}/completeness.json', 'w') as f:
             json.dump({
-                'mean_relative_completeness_error': completeness_error,
+                **summary,
                 'attribution_mode': saliency_map_generator.attribution_mode,
                 'n_steps': saliency_map_generator.default_n_steps,
                 'eg_samples': saliency_map_generator.eg_samples,
                 'sample_size': completeness_sample,
+                'per_image': records,
             }, f, indent=2)
 
     return train_maps, dev_maps, test_maps

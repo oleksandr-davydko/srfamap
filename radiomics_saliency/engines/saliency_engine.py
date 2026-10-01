@@ -170,13 +170,18 @@ class SaliencyMapGenerator:
         return self._attribute_with_baselines(inputs, n_steps, self._sample_baseline_indices(self.eg_samples))
 
     def compute_completeness(self, images, targets, n_steps=None):
-        """Mean relative completeness error of the attributions:
-        ``|sum(A) - (g(x) - mean_b g(baseline_b))| / (|...| + eps)`` where ``g`` is
-        the configured target scalar. A large value flags too-few IG steps or the
-        path crossing singular/epsilon-clamped feature regions."""
+        """Per-image completeness of the attributions, one record per image.
+
+        Completeness says ``sum(A) == g(x) - mean_b g(baseline_b)`` for the configured
+        target scalar ``g``. Each record holds both sides and two errors: the relative
+        error ``|sum(A) - reference| / (|reference| + eps)`` and the absolute one. The
+        relative error explodes wherever the reference is close to zero, so a mean over
+        images can be dominated by one such image; keeping every record lets the caller
+        report robust statistics. A large error flags too few IG steps or a path crossing
+        singular / epsilon-clamped feature regions."""
         n_steps = self.default_n_steps if n_steps is None else n_steps
         tvals = np.asarray(targets).reshape(-1)
-        errors = []
+        records = []
         for i, image in enumerate(images):
             mats = get_texture_matrices(image, self.feature_configs)
             x = self.vectorizer.transform(mats).to(torch.float).to(self.device)
@@ -190,8 +195,19 @@ class SaliencyMapGenerator:
                 attr = self._attribute_with_baselines(x, n_steps, idx)
                 g_base = float(np.mean([self.margin_target(self.baseline_pool[b:b + 1]).item() for b in idx]))
             reference = g_x - g_base
-            errors.append(abs(float(attr.sum().item()) - reference) / (abs(reference) + 1e-8))
-        return float(np.mean(errors)) if errors else float('nan')
+            attribution_sum = float(attr.sum().item())
+            records.append({
+                'index': i,
+                'target': int(tvals[i]),
+                'g_input': g_x,
+                'g_baseline': g_base,
+                'reference': reference,
+                'attribution_sum': attribution_sum,
+                'absolute_error': abs(attribution_sum - reference),
+                'relative_error': abs(attribution_sum - reference) / (abs(reference) + 1e-8),
+                'attributions_finite': bool(torch.isfinite(attr).all().item()),
+            })
+        return records
 
     def set_profiling(self, enabled: bool):
         self.profile_enabled = enabled
