@@ -255,7 +255,10 @@ class SaliencyMapGenerator:
         # Update rather than replace: assigning a fresh dict drops every PyRadiomics
         # default (label, interpolator, force2D, ...) along with the ones being set here.
         extractor.settings.update({
-            'symmetricalGLCM': False,
+            # Symmetric, matching the classifier's GLCM (radiomics_rs, FEATURE_VERSION 3), so
+            # an RFAM maps the same feature definition the model was trained on. This is
+            # also PyRadiomics' default; the one-directional matrix left MCC pinned at 1.
+            'symmetricalGLCM': True,
             # See config for why these two are not left at their defaults; the short
             # version is that the default binning collapses every voxel-based texture
             # feature to a constant on 8-bit images.
