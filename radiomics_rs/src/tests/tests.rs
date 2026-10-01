@@ -28,26 +28,38 @@ fn distinct_3x3() -> ArrayD<u8> {
 }
 
 #[test]
-fn test_glcm_counts_every_valid_pair() {
-    // 0 degrees: 3 rows x 2 pairs, including the last row (previously dropped).
+fn test_glcm_counts_every_valid_pair_in_both_directions() {
+    // 0 degrees: 3 rows x 2 pairs, including the last row (previously dropped); each
+    // pair counted as (i, j) and (j, i).
     let m = glcm(distinct_3x3().view(), 0, 1, false, None);
-    assert_eq!(m.sum(), 6);
-    assert_eq!(m[[7, 8]], 1);
+    assert_eq!(m.sum(), 12);
+    assert_eq!((m[[7, 8]], m[[8, 7]]), (1, 1));
     // 90 degrees: 2 x 3 pairs, including the last column (previously dropped).
     let m = glcm(distinct_3x3().view(), 90, 1, false, None);
-    assert_eq!(m.sum(), 6);
-    assert_eq!(m[[3, 6]], 1);
+    assert_eq!(m.sum(), 12);
+    assert_eq!((m[[3, 6]], m[[6, 3]]), (1, 1));
     // 135 degrees, (r, c) -> (r+1, c-1): (2,4), (3,5), (5,7), (6,8).
     let m = glcm(distinct_3x3().view(), 135, 1, false, None);
-    assert_eq!(m.sum(), 4);
+    assert_eq!(m.sum(), 8);
     assert_eq!(m[[2, 4]] + m[[3, 5]] + m[[5, 7]] + m[[6, 8]], 4);
+    assert_eq!(m, m.t());
+}
+
+#[test]
+fn test_glcm_rare_pair_does_not_form_an_isolated_block() {
+    // The asymmetric matrix made "3 above" and "3 below" separate graph nodes, so a pair
+    // like (3 above 7) could be an isolated block. Symmetric counting links 3 and 7 both
+    // ways, and the same pair appears on both sides of the diagonal.
+    let image = img![[3], [7], [7]];
+    let m = glcm(image.view(), 90, 1, false, None);
+    assert_eq!((m[[3, 7]], m[[7, 3]], m[[7, 7]]), (1, 1, 2));
 }
 
 #[test]
 fn test_glcm_omit_zeros_drops_pairs_touching_background() {
     let image = img![[1, 0, 2]];
     assert_eq!(glcm(image.view(), 0, 1, true, None).sum(), 0);
-    assert_eq!(glcm(image.view(), 0, 1, false, None).sum(), 2);
+    assert_eq!(glcm(image.view(), 0, 1, false, None).sum(), 4);
 }
 
 #[test]
@@ -56,16 +68,19 @@ fn test_glcm_masked_excludes_pairs() {
     let mask = img![[0, 1], [0, 0]];
     assert_eq!(glcm(image.view(), 0, 1, false, None)[[1, 2]], 1);
     assert_eq!(glcm(image.view(), 0, 1, false, Some(mask.view()))[[1, 2]], 0);
+    assert_eq!(glcm(image.view(), 0, 1, false, Some(mask.view()))[[2, 1]], 0);
 }
 
 #[test]
-fn test_glcm_saliency_map_credits_both_pixels_of_each_pair() {
+fn test_glcm_saliency_map_credits_both_pixels_with_both_cells() {
+    // Pair (1, 2) is counted in cells (1, 2) and (2, 1); both pixels get the sum.
     let image = img![[1, 2, 3]];
     let mut a = Array2::<f32>::zeros((256, 256));
     a[[1, 2]] = 10.0;
+    a[[2, 1]] = 4.0;
     a[[2, 3]] = 1.0;
     let map = glcm_saliency_map(image.view(), a.into_dyn().view(), 0, 1, false, None);
-    assert_eq!(map, Array2::from(vec![[10.0f32, 11.0, 1.0]]));
+    assert_eq!(map, Array2::from(vec![[14.0f32, 15.0, 1.0]]));
 }
 
 #[test]

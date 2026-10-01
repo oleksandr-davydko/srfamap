@@ -28,7 +28,12 @@ from radiomics_saliency import config
 #      touching background, GLSZM zone-size column off by one, GLDM centre no longer
 #      counted as its own dependent, NGTDM s_i no longer overflowing u8 -- and now equal
 #      PyRadiomics' own matrices (tests/test_texture_matrices_vs_pyradiomics.py).
-FEATURE_VERSION = 2
+#   3: GLCM is symmetric (P + P^T, PyRadiomics' default). The one-directional matrix was
+#      disconnected in 45-100% of images, pinning MCC to exactly 1; on unmasked liver
+#      (90 degrees, every frame) that left MCC numerically constant (sd ~1e-5), and
+#      standardising it amplified rounding noise ~1e5 along attribution paths, breaking
+#      IG completeness. All GLCM features change.
+FEATURE_VERSION = 3
 
 method_to_layer_dict = {
     'glcm': GlcmFeatures,

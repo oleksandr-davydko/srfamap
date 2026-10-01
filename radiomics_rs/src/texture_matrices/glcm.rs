@@ -59,10 +59,21 @@ where
     }
 }
 
+/// Symmetric GLCM (PyRadiomics' default, `symmetricalGLCM=True`): every pair counts as
+/// both (v1, v2) and (v2, v1), i.e. P + P^T of the one-directional matrix, so the order
+/// of the two pixels does not matter.
+///
+/// The one-directional matrix it replaced (FEATURE_VERSION < 3) treats "level i as first
+/// pixel" and "level i as second pixel" as different nodes of the co-occurrence graph,
+/// so a single rare pair forms an isolated block. That made the matrix disconnected in
+/// 45-100% of images (every unmasked liver frame at 90 degrees, via the scanner overlay),
+/// pinning MCC to exactly 1 and leaving it a numerically constant feature whose
+/// standardisation then amplified rounding noise by ~1e5 along attribution paths.
 pub fn glcm(image: ArrayViewD<u8>, angle: u16, distance: usize, omit_zeros: bool, mask: Option<ArrayViewD<u8>>) -> Array2<u32> {
     let mut glcm = Array2::zeros((256, 256));
     for_each_glcm_pair(&image, angle, distance, omit_zeros, &mask, |_, _, v1, v2| {
         glcm[[v1 as usize, v2 as usize]] += 1;
+        glcm[[v2 as usize, v1 as usize]] += 1;
     });
     glcm
 }
