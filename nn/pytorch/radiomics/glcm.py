@@ -30,7 +30,15 @@ class GlcmFeatures(torch.nn.Module):
 
     def maximal_correlation_coefficient(self, x_normed, px, py) -> torch.Tensor:
         """Maximal Correlation Coefficient: ``sqrt`` of the second-largest
-        eigenvalue of ``q = diag(1/px) @ x_normed @ diag(1/py) @ x_normed^T``.
+        eigenvalue of ``q = diag(1/px) @ x_normed @ diag(1/py) @ x_normed^T``, where
+        ``px[i] = sum_j p(i, j)`` is the row marginal and ``py[j] = sum_i p(i, j)`` the
+        column marginal (PyRadiomics' definition).
+
+        With the marginals the right way round every entry of ``G`` below is at most 1
+        (``p(i, j) <= px[i]`` and ``p(i, j) <= py[j]``), so ``S`` is bounded and the
+        iteration cannot overflow. Before this was corrected the marginals were
+        transposed, ``G`` reached ~1e12 on sparse asymmetric chest X-ray GLCMs, the
+        batched QR overflowed float32, and whole saliency maps came out NaN.
 
         ``q`` is not symmetric, but it is *similar* to the symmetric PSD matrix
         ``S = G @ G^T`` with ``G = x_normed / (sqrt(px) * sqrt(py))`` (because
@@ -57,8 +65,10 @@ class GlcmFeatures(torch.nn.Module):
         The small symmetric solve is hardened (symmetrised + ``nan_to_num``) and, if
         it still fails to converge on a degenerate spectrum (empty matrices,
         repeated eigenvalues), falls back to the raw sorted 2nd subspace vector — so
-        this never raises the LAPACK errors a bare ``eigh`` throws. Numerically
-        equivalent to ``sort(eigvals(q).real)[-2]``.
+        this never raises the LAPACK errors a bare ``eigh`` throws. The fallback is
+        applied per row: a batch-wide fallback would make one example's value depend
+        on which other examples share its batch. Numerically equivalent to
+        ``sort(eigvals(q).real)[-2]``.
         """
         eps = sys.float_info.epsilon
         g = x_normed / (torch.sqrt(px.unsqueeze(2) + eps) * torch.sqrt(py.unsqueeze(1) + eps))
@@ -86,13 +96,18 @@ class GlcmFeatures(torch.nn.Module):
             w = torch.bmm(gt, v)
             t = torch.bmm(w.transpose(1, 2), w)
             t = torch.nan_to_num(0.5 * (t + t.transpose(1, 2)))
+            # Orthogonal iteration already sorts columns by eigenvalue; column 1 is a
+            # (less tightly converged) second eigenvector, used wherever the Ritz
+            # solve fails or yields non-finite vectors -- row by row, never batch-wide.
+            fallback = v[:, :, 1:2]
             try:
                 _, ritz_vectors = torch.linalg.eigh(t)
                 u2 = torch.bmm(v, ritz_vectors[:, :, -2:-1])
             except RuntimeError:
-                # Orthogonal iteration already sorts columns by eigenvalue; column 1
-                # is a (less tightly converged) second eigenvector. Never raises.
-                u2 = v[:, :, 1:2]
+                u2 = torch.cat([self._row_ritz_vector(v[r:r + 1], t[r:r + 1], fallback[r:r + 1])
+                                for r in range(batch)])
+            row_ok = torch.isfinite(u2).all(dim=1, keepdim=True)
+            u2 = torch.where(row_ok, u2, fallback)
 
         gu = torch.bmm(gt, u2)
         # eps floor keeps the sqrt gradient finite where the second eigenvalue is 0
@@ -100,6 +115,14 @@ class GlcmFeatures(torch.nn.Module):
         # feature and its gradient both stay 0 instead of becoming inf/NaN.
         second_largest = torch.sum(gu * gu, dim=(1, 2))
         return torch.sqrt(second_largest.clamp_min(0) + eps)
+
+    @staticmethod
+    def _row_ritz_vector(v, t, fallback):
+        try:
+            _, ritz_vectors = torch.linalg.eigh(t)
+            return torch.bmm(v, ritz_vectors[:, :, -2:-1])
+        except RuntimeError:
+            return fallback
 
     def forward(self, inp):
         if inp.dim() == 4:
@@ -114,18 +137,27 @@ class GlcmFeatures(torch.nn.Module):
         inx_y = (torch.arange(x.shape[2]) + 1).to(self.dummy_param.device)
         i = (torch.arange(x.shape[1]) + 1).repeat(x.shape[2], 1).transpose(1, 0).to(self.dummy_param.device)
         j = (torch.arange(x.shape[2]) + 1).repeat(x.shape[1], 1).to(self.dummy_param.device)
-        px = torch.sum(x_normed, dim=1)
-        py = torch.sum(x_normed, dim=2)
+        # Marginals as PyRadiomics defines them: px is indexed by the row grey level i
+        # (summing over j, dim=2), py by the column grey level j (summing over i,
+        # dim=1). These were transposed until FEATURE_VERSION 2; this repo's GLCMs are
+        # asymmetric, so the swap changed Correlation, IMC1, MCC and SumSquares (the
+        # cluster features only use mu_x + mu_y and were unaffected).
+        px = torch.sum(x_normed, dim=2)
+        py = torch.sum(x_normed, dim=1)
         mu_x = torch.sum(px * inx_x.reshape(1, -1), dim=1)
         mu_y = torch.sum(py * inx_y.reshape(1, -1), dim=1)
         mu_x_matrix = mu_x.reshape(-1, 1, 1)
         mu_y_matrix = mu_y.reshape(-1, 1, 1)
+        # Every property is computed on the normalised matrix p(i, j). The incoming
+        # matrices are raw co-occurrence counts, so ClusterTendency, Contrast,
+        # JointAverage and MaximumProbability -- previously read off the counts --
+        # scaled with the number of pixel pairs instead of describing the texture.
         cluster_prominence = torch.sum(((i + j - mu_x_matrix - mu_y_matrix) ** 4) * x_normed, dim=(1, 2))
         cluster_shade = torch.sum(((i + j - mu_x_matrix - mu_y_matrix) ** 3) * x_normed, dim=(1, 2))
-        cluster_tendency = torch.sum(((i + j - mu_x_matrix - mu_y_matrix) ** 2) * x, dim=(1, 2))
+        cluster_tendency = torch.sum(((i + j - mu_x_matrix - mu_y_matrix) ** 2) * x_normed, dim=(1, 2))
         autocorr = torch.sum(i * j * x_normed, dim=(1, 2))
-        contrast = torch.sum(((i - j) ** 2) * x, dim=(1, 2))
-        joint_avg = torch.sum(i * x, dim=(1, 2))
+        contrast = torch.sum(((i - j) ** 2) * x_normed, dim=(1, 2))
+        joint_avg = torch.sum(i * x_normed, dim=(1, 2))
         flat_x_normed = x_normed.reshape(x.shape[0], -1)
         diff_indices = torch.abs(i - j).reshape(-1).long()
         valid_diff = diff_indices < self.difference_index.numel()
@@ -141,12 +173,15 @@ class GlcmFeatures(torch.nn.Module):
         difference_average = self.get_difference_average(p_x_minus_y)
         difference_entropy = self.get_difference_entropy(p_x_minus_y)
         difference_variance = self.get_difference_variance(difference_average, p_x_minus_y)
-        correlation_denom = (
-            torch.sum(x_normed * (i - mu_x_matrix) ** 2, dim=(1, 2)) ** 0.5
-        ) * (
-            torch.sum(x_normed * (j - mu_y_matrix) ** 2, dim=(1, 2)) ** 0.5
-        )
-        correlation_denom[correlation_denom == 0] = 1
+        # Replacing a zero denominator in place after a ``** 0.5`` leaves the pow's
+        # infinite derivative at 0 in the graph (0 * inf = NaN in backward), so the
+        # degenerate case is selected with ``where`` on a clamped product instead.
+        variance_product = (torch.sum(x_normed * (i - mu_x_matrix) ** 2, dim=(1, 2))
+                            * torch.sum(x_normed * (j - mu_y_matrix) ** 2, dim=(1, 2)))
+        degenerate = variance_product <= 0
+        correlation_denom = torch.where(
+            degenerate, torch.ones_like(variance_product),
+            torch.sqrt(variance_product.clamp_min(sys.float_info.epsilon)))
         correlation = (torch.sum(x_normed * (i - mu_x_matrix) * (j - mu_y_matrix), dim=(1, 2))) / correlation_denom
         joint_energy = torch.sum(x_normed ** 2, dim=(1, 2))
         joint_entropy = -torch.sum(x_normed * torch.log2_(x_normed + sys.float_info.epsilon), dim=(1, 2))
@@ -157,9 +192,11 @@ class GlcmFeatures(torch.nn.Module):
         hxy1 = - torch.sum(x_normed * torch.log2_(margin_probs_cartesian_prod + sys.float_info.epsilon), dim=(1, 2))
         hxy2 = - torch.sum(margin_probs_cartesian_prod * torch.log2_(margin_probs_cartesian_prod + sys.float_info.epsilon), dim=(1, 2))
         imc1_denom = torch.max(hx, hy)
-        imc1_denom[x_sum == 0] = 1
+        imc1_denom = torch.where(imc1_denom > 0, imc1_denom, torch.ones_like(imc1_denom))
         imc1 = (hxy - hxy1) / imc1_denom
-        imc2 = torch.sqrt_(1 - torch.exp_(-2 * (hxy2 - hxy)))
+        # HXY2 >= HXY in exact arithmetic; rounding can make the radicand slightly
+        # negative, which a bare sqrt turns into NaN. PyRadiomics returns 0 there.
+        imc2 = torch.sqrt((1 - torch.exp(-2 * (hxy2 - hxy))).clamp_min(0) + sys.float_info.epsilon)
         k_indexes = self.difference_index.to(x_normed.dtype)
         idm = torch.sum(p_x_minus_y / (1 + k_indexes ** 2), dim=1)
         # Maximal Correlation Coefficient: sqrt of the second-largest eigenvalue of
@@ -169,9 +206,12 @@ class GlcmFeatures(torch.nn.Module):
         maximal_correlation_coefficient = self.maximal_correlation_coefficient(x_normed, px, py)
         idmn = torch.sum(p_x_minus_y / (1 + ((k_indexes ** 2) / (self.gray_levels ** 2))), dim=1)
         id = torch.sum(p_x_minus_y / (1 + k_indexes), dim=1)
-        idn = torch.sum(p_x_minus_y / (1 + (k_indexes / 9)), dim=1)
-        inverse_variance = torch.sum(p_x_minus_y[:] / (1 + k_indexes[:]) ** 2, dim=1)
-        maximum_probability = torch.max(x.reshape(x.shape[0], -1), dim=1).values
+        # PyRadiomics: Idn normalises the difference by Ng (previously a hard-coded 9),
+        # and InverseVariance sums p_{x-y}(k) / k^2 over k >= 1 (previously / (1 + k)^2
+        # over every k, a different quantity).
+        idn = torch.sum(p_x_minus_y / (1 + (k_indexes / self.gray_levels)), dim=1)
+        inverse_variance = torch.sum(p_x_minus_y[:, 1:] / k_indexes[1:] ** 2, dim=1)
+        maximum_probability = torch.max(x_normed.reshape(x.shape[0], -1), dim=1).values
         sum_indices = (i + j).reshape(-1).long()
         valid_sum = (sum_indices >= 2) & (sum_indices < (self.gray_levels * 2))
         p_x_plus_y = torch.zeros(
@@ -187,7 +227,12 @@ class GlcmFeatures(torch.nn.Module):
         sum_average = torch.sum(p_x_plus_y * k_plus_index, dim=1)
         sum_entropy = -torch.sum(p_x_plus_y * torch.log2(p_x_plus_y + sys.float_info.epsilon), dim=1)
         s_of_squares = torch.sum(x_normed * ((i - mu_x_matrix) ** 2), dim=(1, 2))
-        ft = torch.concatenate([
+        # Stack along dim=1: concatenating the 24 (B,) vectors and reshaping to
+        # (-1, 24) -- as this did until FEATURE_VERSION 2 -- is only correct for B=1;
+        # for a batch it interleaves different examples' features into each row. Feature
+        # extraction runs one image at a time and was unaffected, but every batched
+        # Integrated Gradients call scrambled the GLCM features across its steps.
+        ft = torch.stack([
             autocorr,
             cluster_prominence,
             cluster_shade,
@@ -212,5 +257,5 @@ class GlcmFeatures(torch.nn.Module):
             sum_average,
             sum_entropy,
             s_of_squares,
-        ]).reshape(-1, 24)
+        ], dim=1)
         return ft

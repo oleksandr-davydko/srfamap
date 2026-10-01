@@ -10,8 +10,8 @@ import numpy as np
 import torch
 from sklearn.model_selection import train_test_split
 
-from data.datasets import (load_dataset_with_heldout_test, official_train_size,
-                           subsample_loaded_dataset)
+from data.datasets import (heldout_is_drawn, load_dataset_with_heldout_test,
+                           official_train_size, subsample_loaded_dataset)
 from radiomics_saliency import config
 from radiomics_saliency.experiment import run_experiment
 from radiomics_saliency.pipeline.driver import run_single_step
@@ -48,6 +48,14 @@ if __name__ == '__main__':
                              'and redraw the held-out set from all images (PneumoniaMNIST '
                              'only). Use when the shipped test split is distributionally '
                              'shifted. Mutually exclusive with --official-splits.')
+    parser.add_argument('--resample-heldout', action='store_true',
+                        help='Redraw the held-out test set in every iteration (seeded by '
+                             'the iteration index) instead of holding one fixed test set '
+                             'out of all of them -- full Monte-Carlo cross-validation, so '
+                             'the spread across iterations includes test-set sampling. '
+                             'Each split index always maps to the same draw, so separate '
+                             'base/ROAR/metrics invocations of one split agree. Only for '
+                             'datasets whose held-out set is drawn rather than shipped.')
     parser.add_argument('--official-splits', action='store_true',
                         help="Use the dataset's own published train/val/test division "
                              'instead of resampling train/dev. For PneumoniaMNIST that is '
@@ -143,6 +151,18 @@ if __name__ == '__main__':
                         help='Kernel radius for the voxel-based extraction behind the activation '
                              'maps (default: 3). A radius of 1 returns a map narrower than the '
                              'image, which is then padded back and lands misaligned.')
+    parser.add_argument('--regenerate-saliency', action='store_true',
+                        help='Recompute the train/dev/test saliency maps even when cached maps '
+                             'exist, overwriting them. For changes to the attribution path '
+                             'only: a change to the texture features themselves makes the '
+                             'cached features and weights stale too, which the feature '
+                             'version check refuses -- run those into a fresh results '
+                             'directory instead.')
+    parser.add_argument('--ris-sigma', type=float, default=10.0,
+                        help='Standard deviation, in grey levels, of the rounded Gaussian '
+                             'noise the Relative Input Stability metric perturbs inputs with '
+                             '(default: 10, large enough to cross most RFAM bins; see '
+                             'config.ris_noise_sigma). Only tissue pixels (>0) are perturbed.')
     parser.add_argument('--roar-percent', type=float, default=30,
                         help='Share of the attributed pixels ROAR removes, in percent '
                              '(default: 30). Ranked over the non-zero attributions, so 30 '
@@ -178,34 +198,62 @@ if __name__ == '__main__':
     config.train_batch_size = args.batch_size
     config.activation_bin_width = args.activation_bin_width
     config.activation_kernel_radius = args.activation_kernel_radius
+    config.ris_noise_sigma = args.ris_sigma
     if args.pool_splits and args.official_splits:
         raise ValueError('--pool-splits and --official-splits are mutually exclusive: '
                          'pooling discards the shipped division that --official-splits '
                          'reproduces.')
-    train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels, heldout_test_ids = \
-        load_dataset_with_heldout_test(args.datasetname, args.datapath,
-                                       pool_splits=args.pool_splits)
-    if args.subsample:
-        train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels, \
-            heldout_test_ids = subsample_loaded_dataset(
-                train_dev_images, train_dev_labels, heldout_test_images,
-                heldout_test_labels, heldout_test_ids, args.subsample,
-                balance=args.balance_labels)
-        counts = np.bincount(train_dev_labels.reshape(-1))
-        print(f'subsampled to {args.subsample} '
-              f'(balanced={args.balance_labels}): '
-              f'train_dev={train_dev_images.shape[0]} '
-              f'test={heldout_test_images.shape[0]} '
-              f'train_dev per class={counts.tolist()}')
-    print(train_dev_images.shape)
-    print(train_dev_labels.shape)
-    print(heldout_test_images.shape)
-    print(heldout_test_labels.shape)
-    config.image_max_width = train_dev_images.shape[1]
+    if args.resample_heldout:
+        if args.official_splits:
+            raise ValueError('--resample-heldout and --official-splits are mutually '
+                             'exclusive: the official test split is shipped, not drawn.')
+        if not heldout_is_drawn(args.datasetname, args.pool_splits):
+            raise ValueError(f'--resample-heldout is not defined for dataset '
+                             f'{args.datasetname}: its held-out test set is shipped, so '
+                             f'there is nothing to redraw.')
+
+    def load_split(heldout_seed):
+        (train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels,
+         heldout_test_ids, train_dev_groups) = \
+            load_dataset_with_heldout_test(args.datasetname, args.datapath,
+                                           heldout_seed=heldout_seed,
+                                           pool_splits=args.pool_splits)
+        if train_dev_groups is not None:
+            print(f'patient-grouped split: {np.unique(train_dev_groups).size} distinct '
+                  f'groups in train/dev pool (no group appears in the held-out test set)')
+        if args.subsample:
+            (train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels,
+             heldout_test_ids, train_dev_groups) = subsample_loaded_dataset(
+                    train_dev_images, train_dev_labels, heldout_test_images,
+                    heldout_test_labels, heldout_test_ids, args.subsample,
+                    balance=args.balance_labels, train_dev_groups=train_dev_groups)
+            counts = np.bincount(train_dev_labels.reshape(-1))
+            print(f'subsampled to {args.subsample} '
+                  f'(balanced={args.balance_labels}): '
+                  f'train_dev={train_dev_images.shape[0]} '
+                  f'test={heldout_test_images.shape[0]} '
+                  f'train_dev per class={counts.tolist()}')
+        print(f'heldout_seed={heldout_seed}')
+        print(train_dev_images.shape)
+        print(train_dev_labels.shape)
+        print(heldout_test_images.shape)
+        print(heldout_test_labels.shape)
+        config.image_max_width = train_dev_images.shape[1]
+        return (train_dev_images, train_dev_labels, heldout_test_images,
+                heldout_test_labels, heldout_test_ids, train_dev_groups)
+
+    if not args.resample_heldout:
+        loaded = load_split(0)
     dev_size_within_train_dev = 15 / 85
 
-    # Create one held-out test set, then resplit only the train/dev pool per iteration.
+    # By default one held-out test set is created and only the train/dev pool is resplit
+    # per iteration; --resample-heldout redraws the held-out set too, seeded by the
+    # iteration so every stage invoked for this split sees the same test set.
     for iteration in range(args.begin, args.end):
+        if args.resample_heldout:
+            loaded = load_split(iteration)
+        (train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels,
+         heldout_test_ids, train_dev_groups) = loaded
         train_dev_indices = np.arange(train_dev_images.shape[0])
         if args.official_splits:
             # train_dev_images is the dataset's train split followed by its val split,
@@ -218,6 +266,23 @@ if __name__ == '__main__':
             indices_dev = train_dev_indices[n_train:]
             print(f'official splits: train={indices_train.size} dev={indices_dev.size} '
                   f'test={heldout_test_images.shape[0]}')
+        elif train_dev_groups is not None:
+            # Patient-grouped: the same technique used for the held-out test set, so a
+            # patient present in this iteration's train split never also appears in its
+            # dev split. Without this, the group-aware test split above would remove
+            # test-time leakage but leave train/dev leakage in its place.
+            flat_labels = train_dev_labels.reshape(-1)
+            unique_groups, first_seen = np.unique(train_dev_groups, return_index=True)
+            group_labels = flat_labels[first_seen]
+            train_groups_u, dev_groups_u = train_test_split(
+                unique_groups,
+                test_size=dev_size_within_train_dev,
+                random_state=iteration,
+                stratify=group_labels,
+            )
+            is_dev = np.isin(train_dev_groups, dev_groups_u)
+            indices_train = train_dev_indices[~is_dev]
+            indices_dev = train_dev_indices[is_dev]
         else:
             indices_train, indices_dev, _, _ = train_test_split(
                 train_dev_indices, train_dev_labels,
@@ -243,6 +308,7 @@ if __name__ == '__main__':
             completeness_sample=args.completeness_sample,
             profile_saliency=args.profile_saliency,
             run_saliency=not args.skip_saliency_generation,
+            regenerate_saliency=args.regenerate_saliency,
             run_roar=not args.skip_roar,
             roar_sign=args.roar_sign,
             roar_map=args.roar_map,

@@ -17,7 +17,11 @@ class GlszmFeatures(torch.nn.Module):
         j = (torch.arange(x.shape[2]) + 1).repeat(x.shape[1], 1).to(inp.device)
         nz = torch.sum(x, dim=(1, 2))
         nz[nz == 0] = 1
-        np = x.size(1) * x.size(2)
+        # Np, the number of voxels in the zones (sum of zone size x count), as PyRadiomics
+        # derives it. It was the matrix's own size (grey levels x max zone size), which
+        # has nothing to do with the image.
+        np = torch.sum(x * j, dim=(1, 2))
+        np = torch.where(np > 0, np, torch.ones_like(np))
         small_area_emphasis = torch.sum(x / (j ** 2), dim=(1, 2)) / nz
         large_area_emphasis = torch.sum(x * (j ** 2), dim=(1, 2)) / nz
         gray_level_non_uniformity = torch.sum(torch.sum(x, dim=2) ** 2, dim=1) / nz

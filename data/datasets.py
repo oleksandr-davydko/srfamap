@@ -1,5 +1,3 @@
-
-
 import scipy
 import numpy as np
 from skimage.io import imread
@@ -26,28 +24,80 @@ def load_mnist_digits():
 def build_single_heldout_test_set(images: np.ndarray,
                                   labels: np.ndarray,
                                   test_size: float = 0.15,
-                                  random_state: int = 0):
+                                  random_state: int = 0,
+                                  groups: np.ndarray = None):
+    # Split into a train/dev pool and a held-out test set.
+    #
+    # `groups` (one entry per image, e.g. a patient id) makes the split patient-level
+    # instead of image-level: every image belonging to a group lands entirely in the
+    # train/dev pool or entirely in the test set, never split across the two. Omitting
+    # it reproduces the original image-level stratified split -- used for datasets with
+    # no repeated-subject structure, where there is nothing to group by.
+    #
+    # Image-level splitting on a dataset with multiple images per subject (e.g. several
+    # scan frames per patient) leaks: near-duplicate frames of the same subject can land
+    # on both sides of the split, so the held-out score partly measures memorisation of
+    # that subject rather than generalisation. See liver_fatty / liver_fatty_masked.
+    #
+    # Returns a 6-tuple: (train_dev_images, train_dev_labels, test_images, test_labels,
+    # test_indices, train_dev_groups). train_dev_groups is None when `groups` is None,
+    # so callers that do not need group-aware downstream splitting can ignore it.
     indices = np.arange(images.shape[0])
-    train_dev_indices, test_indices, train_dev_labels, test_labels = train_test_split(
-        indices,
-        labels,
+    if groups is None:
+        train_dev_indices, test_indices, train_dev_labels, test_labels = train_test_split(
+            indices,
+            labels,
+            test_size=test_size,
+            random_state=random_state,
+            stratify=labels.reshape(-1)
+        )
+        return (
+            images[train_dev_indices],
+            train_dev_labels,
+            images[test_indices],
+            test_labels,
+            test_indices,
+            None,
+        )
+
+    flat_labels = labels.reshape(-1)
+    unique_groups, first_seen = np.unique(groups, return_index=True)
+    group_labels = flat_labels[first_seen]
+    # Sanity check: every image sharing a group id is expected to share its label (e.g.
+    # every frame of one patient carries that patient's diagnosis). A violation would
+    # mean `groups` is not actually a subject id, so surface it rather than silently
+    # producing a split that mixes classes within a group.
+    for g, gl in zip(unique_groups, group_labels):
+        member_labels = flat_labels[groups == g]
+        if not np.all(member_labels == gl):
+            raise ValueError(
+                'group %r has inconsistent labels %s; grouped splitting assumes one '
+                'label per group' % (g, np.unique(member_labels)))
+
+    train_dev_groups_u, test_groups_u = train_test_split(
+        unique_groups,
         test_size=test_size,
         random_state=random_state,
-        stratify=labels.reshape(-1)
+        stratify=group_labels,
     )
+    is_test = np.isin(groups, test_groups_u)
+    train_dev_indices = indices[~is_test]
+    test_indices = indices[is_test]
     return (
         images[train_dev_indices],
-        train_dev_labels,
+        labels[train_dev_indices],
         images[test_indices],
-        test_labels,
+        labels[test_indices],
         test_indices,
+        groups[train_dev_indices],
     )
 
 
 def subsample_loaded_dataset(train_dev_images, train_dev_labels,
                              test_images, test_labels, test_ids,
                              total: int, random_state: int = 0,
-                             balance: bool = False):
+                             balance: bool = False,
+                             train_dev_groups=None):
     """Cut an already-loaded dataset down to ``total`` images.
 
     The train/dev pool and the held-out test set keep their existing proportion, so the
@@ -62,11 +112,16 @@ def subsample_loaded_dataset(train_dev_images, train_dev_labels,
     quota contributes everything it has, leaving the result short of ``total``.
 
     Selection is seeded, so every condition in a run sees the same subsample.
+
+    Also returns the subsampled ``train_dev_groups`` alongside the images/labels
+    (``None`` if the caller had none), so callers threading patient ids through for a
+    grouped train/dev split keep them aligned with the subsample.
     """
     n_train_dev = train_dev_images.shape[0]
     n_test = test_images.shape[0]
     if total >= n_train_dev + n_test and not balance:
-        return train_dev_images, train_dev_labels, test_images, test_labels, test_ids
+        return (train_dev_images, train_dev_labels, test_images, test_labels, test_ids,
+                train_dev_groups)
 
     keep_fraction = total / float(n_train_dev + n_test)
     n_keep_train_dev = max(1, int(round(n_train_dev * keep_fraction)))
@@ -94,8 +149,9 @@ def subsample_loaded_dataset(train_dev_images, train_dev_labels,
 
     td = pick(train_dev_labels, n_keep_train_dev, n_train_dev)
     te = pick(test_labels, n_keep_test, n_test)
+    kept_groups = None if train_dev_groups is None else np.asarray(train_dev_groups)[td]
     return (train_dev_images[td], train_dev_labels[td],
-            test_images[te], test_labels[te], np.asarray(test_ids)[te])
+            test_images[te], test_labels[te], np.asarray(test_ids)[te], kept_groups)
 
 
 def official_train_size(dataset_name: str):
@@ -113,6 +169,17 @@ def official_train_size(dataset_name: str):
     if dataset_name in ('raw_blood_cells', 'medmnist_blood'):
         return len(BloodMNIST(split="train", size=64, download=True).labels)
     return None
+
+
+# Datasets whose held-out test set is drawn by build_single_heldout_test_set, so that
+# heldout_seed changes it. Every other dataset ships its own test split and ignores it.
+_DRAWN_HELDOUT = ('tuberculosis', 'raw_tuberculosis', 'liver_fatty', 'liver_fatty_masked',
+                  'kermany_pneumonia')
+
+
+def heldout_is_drawn(dataset_name: str, pool_splits: bool = False) -> bool:
+    """True if ``heldout_seed`` selects this dataset's held-out test set."""
+    return pool_splits or dataset_name in _DRAWN_HELDOUT
 
 
 def load_dataset_with_heldout_test(dataset_name: str, data_path: str,
@@ -143,26 +210,37 @@ def _load_dataset_with_shipped_test(dataset_name: str, data_path: str,
         images, labels = load_raw_tuberculosis_data(data_path)
         return build_single_heldout_test_set(images, labels, random_state=heldout_seed)
     elif dataset_name == 'liver_fatty':
-        images, labels = load_data(data_path)
-        return build_single_heldout_test_set(images, labels, random_state=heldout_seed)
+        images, labels, groups = load_data(data_path)
+        return build_single_heldout_test_set(images, labels, random_state=heldout_seed,
+                                             groups=groups)
     elif dataset_name == 'liver_fatty_masked':
-        images, labels = load_liver_masked(data_path)
-        return build_single_heldout_test_set(images, labels, random_state=heldout_seed)
+        images, labels, groups = load_liver_masked(data_path)
+        return build_single_heldout_test_set(images, labels, random_state=heldout_seed,
+                                             groups=groups)
+    elif dataset_name == 'kermany_pneumonia':
+        images, labels, groups = load_kermany_pneumonia(data_path)
+        return build_single_heldout_test_set(images, labels, random_state=heldout_seed,
+                                             groups=groups)
     elif dataset_name == 'medmnist_pneumonia':
         images, labels, test_images, test_labels = load_medmnist_pneumonia()
-        return images, labels, test_images, test_labels, np.arange(test_images.shape[0])
+        return (images, labels, test_images, test_labels,
+                np.arange(test_images.shape[0]), None)
     elif dataset_name == 'medmnist_derma':
         images, labels, test_images, test_labels = load_medmnist_derma()
-        return images, labels, test_images, test_labels, np.arange(test_images.shape[0])
+        return (images, labels, test_images, test_labels,
+                np.arange(test_images.shape[0]), None)
     elif dataset_name in ('raw_blood_cells', 'medmnist_blood'):
         images, labels, test_images, test_labels = load_medmnist_blood()
-        return images, labels, test_images, test_labels, np.arange(test_images.shape[0])
+        return (images, labels, test_images, test_labels,
+                np.arange(test_images.shape[0]), None)
     elif dataset_name == 'brain_mri':
         images, labels, test_images, test_labels = load_brain_mri_data(data_path)
-        return images, labels, test_images, test_labels, np.arange(test_images.shape[0])
+        return (images, labels, test_images, test_labels,
+                np.arange(test_images.shape[0]), None)
     elif dataset_name == 'mnist':
         images, labels, test_images, test_labels = load_mnist_digits()
-        return images, labels, test_images, test_labels, np.arange(test_images.shape[0])
+        return (images, labels, test_images, test_labels,
+                np.arange(test_images.shape[0]), None)
     raise ValueError(f'Unsupported dataset: {dataset_name}')
 
 def load_data(data_path: str):
@@ -182,7 +260,8 @@ def load_data(data_path: str):
             labels.append(label)
     images = np.asarray(images)
     labels = np.asarray(labels).reshape((-1,1))
-    return images, labels
+    groups = np.asarray(patient_label).reshape(-1)
+    return images, labels, groups
     
 def load_liver_masked(data_path: str):
     file_name = f'{data_path}/liver.mat'
@@ -202,7 +281,20 @@ def load_liver_masked(data_path: str):
             labels.append(label)
     images = np.asarray(images)
     labels = np.asarray(labels).reshape((-1,1))
-    return images, labels
+    groups = np.asarray(patient_label).reshape(-1)
+    return images, labels, groups
+
+
+def load_kermany_pneumonia(data_path: str):
+    """Balanced one-image-per-patient pneumonia set rebuilt from the Kermany source.
+
+    Built by scripts/build_kermany_pneumonia.py; pixels are identical to PneumoniaMNIST's
+    64px release for the same source file. One image per patient makes every split
+    patient-disjoint; the ids are still returned as groups so the grouped split path
+    (and its one-label-per-group check) is used.
+    """
+    data = np.load(f'{data_path}/kermany_pneumonia_64.npz')
+    return data['images'], data['labels'], data['patient_ids']
 
 
 _PNEUMONIA_POOL = None

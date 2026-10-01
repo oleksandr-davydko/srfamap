@@ -1,137 +1,84 @@
-﻿use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
-use numpy::Ix2;
-use numpy::ndarray::{Array2, ArrayBase, ArrayViewD, Axis, OwnedRepr};
+use ndarray::{Array2, ArrayViewD};
 
-fn update_glszm_frequency(visited_pixels: &mut ArrayBase<OwnedRepr<u32>, Ix2>, mut current_zone_id: u32, unique_frequency: &mut HashMap<u32, u32>, y_current: usize, x_current: usize) {
-    visited_pixels[[y_current, x_current]] = current_zone_id;
-    let count = unique_frequency.entry(current_zone_id).or_insert(0);
-    let incremented = *count + 1;
-    unique_frequency.insert(current_zone_id, incremented);
+/// One 8-connected zone of equal grey level.
+pub struct Zone {
+    pub value: u8,
+    pub pixels: Vec<(usize, usize)>,
 }
 
-fn process_element(queue: &mut VecDeque<(usize, usize)>,
-                   omit_zeros: bool,
-                   image: &ArrayViewD<u8>,
-                   i: usize,
-                   j: usize,
-                   zone_id: &mut u32,
-                   unique_frequency: &mut HashMap::<u32, u32>,
-                   visited_pixels: &mut Array2<u32>) {
-    if visited_pixels[[i, j]] != 0 {
-        return;
-    }
-    if image[[i, j]] == 0 && omit_zeros {
-        return;
-    }
-    let columns = image.shape()[1];
+/// All 8-connected zones of equal grey level (PyRadiomics' 2D connectivity).
+///
+/// Shared by the matrix and its back-projection. A pixel takes part in a zone only if
+/// it is not masked (mask == 1) and, with `omit_zeros`, not 0, so a zone can never grow
+/// across masked or background pixels. (Previously masked pixels joined zones and any
+/// zone touching the mask was then dropped as a whole.) Each pixel is enqueued once.
+pub fn find_zones(image: &ArrayViewD<u8>, omit_zeros: bool, mask: &Option<ArrayViewD<u8>>) -> Vec<Zone> {
     let rows = image.shape()[0];
-    let degree0equal = j + 1 < columns && image[[i, j]] == image[[i, j + 1]];
-    let degree45equal = j + 1 < columns && i + 1 < rows && image[[i + 1, j + 1]] == image[[i, j]];
-    let degree90equal = i + 1 < rows && image[[i + 1, j]] == image[[i, j]];
-    let degree135equal = i + 1 < rows && j >= 1 && image[[i + 1, j - 1]] == image[[i, j]];
-    let degree180equal = j >= 1 && image[[i, j - 1]] == image[[i, j]];
-    let degree225equal = j >= 1 && i >= 1 && image[[i - 1, j - 1]] == image[[i, j]];
-    let degree270equal = i >= 1 && image[[i - 1, j]] == image[[i, j]];
-    let degree315equal = i >= 1 && j + 1 < columns && image[[i - 1, j + 1]] == image[[i, j]];
-    if degree0equal {
-        queue.push_back((i, j + 1));
-    }
-    if degree45equal {
-        queue.push_back((i + 1, j + 1));
-    }
-    if degree90equal {
-        queue.push_back((i + 1, j));
-    }
-    if degree135equal {
-        queue.push_back((i + 1, j - 1));
-    }
-    if degree180equal {
-        queue.push_back((i, j - 1));
-    }
-    if degree225equal {
-        queue.push_back((i - 1, j - 1));
-    }
-    if degree270equal {
-        queue.push_back((i - 1, j));
-    }
-    if degree315equal {
-        queue.push_back((i - 1, j + 1));
-    }
-    update_glszm_frequency(visited_pixels, *zone_id, unique_frequency, i, j);
-
-}
-
-pub fn calculate_zone_stats(image: &ArrayViewD<u8>, omit_zeros: bool) -> (ArrayBase<OwnedRepr<u32>, Ix2>, HashMap<u32, u8>, HashMap<u32, u32>) {
-    let columns = image.shape()[1];
-    let rows = image.shape()[0];
-    let mut zone_map = Array2::zeros((rows, columns));
-    let mut current_zone_id = 1;
-    let mut intensity_to_zone_map = HashMap::<u32, u8>::new();
-    let mut unique_frequencies = HashMap::<u32, u32>::new();
-    for i in 0..rows {
-        for j in 0..columns {
-            // skip visited pixel
-            let pixel_val = zone_map[[i, j]];
-            if pixel_val != 0 {
-                continue
+    let cols = image.shape()[1];
+    let eligible = |r: usize, c: usize| -> bool {
+        !(omit_zeros && image[[r, c]] == 0) && !matches!(mask, Some(m) if m[[r, c]] == 1)
+    };
+    let mut visited = Array2::<bool>::from_elem((rows, cols), false);
+    let mut zones = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            if visited[[r, c]] || !eligible(r, c) {
+                continue;
             }
-            let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-            queue.push_back((i, j));
-            while queue.len() > 0 {
-                let (x, y) = queue.pop_front().unwrap();
-                process_element(&mut queue,
-                                omit_zeros,
-                                &image,
-                                x,
-                                y,
-                                &mut current_zone_id,
-                                &mut unique_frequencies,
-                                &mut zone_map)
-            }
-            intensity_to_zone_map.insert(current_zone_id, image[[i, j]]);
-            current_zone_id = current_zone_id + 1;
-        }
-    }
-    intensity_to_zone_map.insert(current_zone_id, image[[image.len_of(Axis(0)) - 1, image.len_of(Axis(1)) - 1]]);
-    (zone_map, intensity_to_zone_map, unique_frequencies)
-}
-
-pub fn glszm(image: ArrayViewD<u8>, omit_zeros: bool, fixed_max_size: usize, mask: Option<ArrayViewD<u8>>) -> (Array2<u16>, Array2<u32>) {
-    let (zone_map, intensity_map, unique_frequency) = calculate_zone_stats(&image, omit_zeros);
-    if unique_frequency.len() == 0 {
-        return (Array2::zeros((256, fixed_max_size)), zone_map);
-    }
-    let mut invalid_zones: HashMap<u32, bool> = HashMap::new();
-    if let Some(mask_view) = mask {
-        for i in 0..image.shape()[0] {
-            for j in 0..image.shape()[1] {
-                if mask_view[[i, j]] == 1 {
-                    let zone_id = zone_map[[i, j]];
-                    if zone_id != 0 {
-                        invalid_zones.insert(zone_id, true);
+            let value = image[[r, c]];
+            let mut pixels = Vec::new();
+            let mut queue = VecDeque::new();
+            visited[[r, c]] = true;
+            queue.push_back((r, c));
+            while let Some((y, x)) = queue.pop_front() {
+                pixels.push((y, x));
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        if dy == 0 && dx == 0 {
+                            continue;
+                        }
+                        let (ny, nx) = (y as isize + dy, x as isize + dx);
+                        if ny < 0 || nx < 0 || ny >= rows as isize || nx >= cols as isize {
+                            continue;
+                        }
+                        let (ny, nx) = (ny as usize, nx as usize);
+                        if !visited[[ny, nx]] && image[[ny, nx]] == value && eligible(ny, nx) {
+                            visited[[ny, nx]] = true;
+                            queue.push_back((ny, nx));
+                        }
                     }
                 }
             }
+            zones.push(Zone { value, pixels });
         }
     }
+    zones
+}
+
+/// Matrix column of a zone of `size` pixels: size s is stored at s - 1, the same
+/// 1-based convention as GLRLM run lengths and PyRadiomics. (It was stored at s, so
+/// every zone read one pixel larger in the features.) Zones larger than the matrix is
+/// wide are clipped into its last column rather than dropped, so they still count.
+pub fn zone_column(size: usize, max_size: usize) -> usize {
+    size.min(max_size) - 1
+}
+
+/// GLSZM and the zone-id map (0 = no zone). `fixed_max_size` 0 sizes the matrix to the
+/// largest zone.
+pub fn glszm(image: ArrayViewD<u8>, omit_zeros: bool, fixed_max_size: usize, mask: Option<ArrayViewD<u8>>) -> (Array2<u16>, Array2<u32>) {
+    let zones = find_zones(&image, omit_zeros, &mask);
     let max_size = match fixed_max_size {
-        0 => *(unique_frequency.values().max().unwrap()) as usize,
-        _ => fixed_max_size
+        0 => zones.iter().map(|z| z.pixels.len()).max().unwrap_or(1),
+        _ => fixed_max_size,
     };
     let mut glszm = Array2::zeros((256, max_size));
-    for (zone, freq) in unique_frequency.into_iter() {
-        if invalid_zones.contains_key(&zone) {
-            continue;
-        }
-        if !intensity_map.contains_key(&(zone)) {
-            println!("Missing key for {zone} zone");
-        } else {
-            if freq > (max_size - 1).try_into().unwrap()  {
-                continue;
-            }
-            let intensity = intensity_map[&(zone)];
-            glszm[[intensity as usize, freq as usize]] += 1;
+    let mut zone_map = Array2::zeros((image.shape()[0], image.shape()[1]));
+    for (id, zone) in zones.iter().enumerate() {
+        glszm[[zone.value as usize, zone_column(zone.pixels.len(), max_size)]] += 1;
+        for &(r, c) in &zone.pixels {
+            zone_map[[r, c]] = id as u32 + 1;
         }
     }
     (glszm, zone_map)

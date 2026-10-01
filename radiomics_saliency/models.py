@@ -30,6 +30,11 @@ class ExplanationWrapper(torch.nn.Module):
         self.register_buffer('std', None if std is None else std.to(config.device))
 
     def forward(self, inp):
+        # quantus metrics pass (N, 1, H, W) -- a genuine channel axis is required for its
+        # own shape assertions to see the full H*W pixel count (see saliency_engine.py
+        # compute_map_metrics) -- but generate_features wants plain (N, H, W).
+        if inp.dim() == 4 and inp.shape[1] == 1:
+            inp = inp.squeeze(1)
         features_together = generate_features(inp.cpu().detach().numpy(), self.feature_configs, False)
         features_together = features_together.float().to(config.device)
         if self.mean is not None:

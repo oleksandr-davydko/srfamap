@@ -2,11 +2,10 @@ import torch
 import sys
 
 class GlrlmFeatures(torch.nn.Module):
-    def __init__(self, image_pixels_count: int):
+    def __init__(self):
         super().__init__()
         self.dummy_param = torch.nn.Parameter(torch.empty(0))
         self.output_size = 16
-        self.image_pixels_count = image_pixels_count
 
     def forward(self, inp):
         if inp.dim() == 4:
@@ -20,7 +19,11 @@ class GlrlmFeatures(torch.nn.Module):
         # when image contains 0 only
         nr[nr == 0] = 1
         x_normed = x / nr.reshape(-1, 1, 1)
-        np = self.image_pixels_count
+        # Np, the number of voxels the runs cover, read off the matrix as PyRadiomics
+        # does (sum over runs of length x count). It was a constructor constant of
+        # 64 * 64, wrong for any other image size and for every masked ROI.
+        np = torch.sum(x * j, dim=(1, 2))
+        np = torch.where(np > 0, np, torch.ones_like(np))
         short_run_emphasis = torch.sum(x / (j ** 2), dim=(1, 2)) / nr
         long_run_emphasis = torch.sum(x * (j ** 2), dim=(1, 2)) / nr
         gray_level_non_uniformity = torch.sum(torch.sum(x, dim=2) ** 2, dim=1) / nr

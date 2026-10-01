@@ -56,16 +56,24 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
             image, rfam_test_maps[3][i])
 
     def generate_activation_map_for_pertrubation(model, inputs, targets):
+        # quantus hands back whatever shape compute_map_metrics passed in -- (N, 1, H, W) --
+        # so drop the channel axis to get plain (N, H, W) images again.
+        if inputs.ndim == 4 and inputs.shape[1] == 1:
+            inputs = inputs[:, 0]
         features = generate_features(inputs, extraction_parameters, False)
         activation_map, _ = saliency_map_generator.generate_activation_map(
             inputs[0], features[0], medians, int(targets[0]))
         activation_map = np.asarray(activation_map)[0]
-        activation_map = activation_map.reshape((-1,) + activation_map.shape).astype('float64')
+        # Match the (N, 1, H, W) convention compute_map_metrics passes as a_batch/x_batch,
+        # so quantus's own reshape/compare logic sees consistent shapes throughout.
+        activation_map = activation_map.reshape((1, 1) + activation_map.shape).astype('float64')
         return activation_map
 
     def generate_saliency_map_for_pertrubation(model, inputs, targets):
+        if inputs.ndim == 4 and inputs.shape[1] == 1:
+            inputs = inputs[:, 0]
         saliency_map = saliency_map_generator.generate_saliency_map(inputs[0].astype('uint8'), int(targets[0]))
-        return saliency_map.reshape((1,) + saliency_map.shape)
+        return saliency_map.reshape((1, 1) + saliency_map.shape)
 
     print('Computing faithfulness metrics...')
     smm_metrics = saliency_map_generator.compute_map_metrics(

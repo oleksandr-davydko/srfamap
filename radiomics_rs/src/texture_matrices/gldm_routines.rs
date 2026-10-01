@@ -1,38 +1,20 @@
-use ndarray::{Array2, ArrayViewD, Axis, concatenate, s};
+use ndarray::{Array2, ArrayViewD};
 
+use crate::texture_matrices::neighbourhood::for_each_neighbourhood;
+
+/// Whether a neighbour depends on the centre: |centre - neighbour| <= alpha.
+pub fn depends(centre: u8, neighbour: u8, alpha: u8) -> bool {
+    (centre as i16 - neighbour as i16).abs() <= alpha as i16
+}
+
+/// GLDM: row = centre grey level, column = number of dependent neighbours (0-based, as
+/// PyRadiomics stores it). The centre itself is not counted. (It used to be -- it always
+/// "depends" on itself -- so every entry sat one column to the right.)
 pub fn gldm(image: ArrayViewD<u8>, alpha: u8, delta: usize, omit_zeros: bool, mask: Option<ArrayViewD<u8>>) -> Array2<u16> {
-    let width = image.shape()[0];
-    let height = image.shape()[1];
     let mut gldm = Array2::zeros((256, 256));
-    let t = image.into_shape((width, height)).unwrap().to_owned();
-    let mut padded = concatenate![
-        Axis(0), Array2::zeros((delta, height)), t, Array2::zeros((delta, height))
-    ];
-    padded = concatenate![
-        Axis(1), Array2::zeros((width + 2 * delta, delta)), padded, Array2::zeros((width + 2 * delta, delta))
-    ];
-    let mut padded_mask = Array2::zeros((width + 2 * delta, height + 2 * delta));
-    if let Some(mask_view) = mask {
-        for y in 0..width {
-            for x in 0..height {
-                padded_mask[[y + delta, x + delta]] = mask_view[[y, x]];
-            }
-        }
-    }
-    for y in delta..delta+width {
-        for x in delta..delta+height {
-            let central_value = padded[[y, x]];
-            if central_value == 0 && omit_zeros {
-                continue;
-            }
-            if padded_mask.slice(s![y-delta..y + delta + 1, x-delta..x + delta + 1]).iter().any(|&v| v == 1) {
-                continue;
-            }
-            let slice = padded.slice(s![y-delta..y + delta + 1, x-delta..x + delta + 1]);
-            let diff = slice.mapv(|e| ((central_value as i16 - e as i16).abs() <= alpha as i16) as u8);
-            let sum = diff.sum();
-            gldm[[central_value as usize, sum as usize]] += 1;
-        }
-    }
+    for_each_neighbourhood(&image, delta, omit_zeros, &mask, |_, centre, neighbours| {
+        let dependent = neighbours.iter().filter(|&&(r, c)| depends(centre, image[[r, c]], alpha)).count();
+        gldm[[centre as usize, dependent]] += 1;
+    });
     gldm
 }

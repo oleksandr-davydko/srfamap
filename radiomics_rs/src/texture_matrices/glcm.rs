@@ -1,46 +1,68 @@
-﻿use ndarray::{s, Array, Array2, ArrayViewD, Axis};
+use ndarray::{Array2, ArrayViewD};
 
-pub fn glcm(image: ArrayViewD<u8>, angle: u16, distance: usize, omit_zeros: bool, mask: Option<ArrayViewD<u8>>) -> Array2<u32> {
-    if angle != 0 && angle != 45 && angle != 90 && angle != 135 {
-        panic!("specified angle is not supported")
+/// Row/column offset of the second pixel of a co-occurring pair.
+pub fn glcm_offset(angle: u16, distance: usize) -> (isize, isize) {
+    let d = distance as isize;
+    match angle {
+        0 => (0, d),
+        45 => (d, d),
+        90 => (d, 0),
+        135 => (d, -d),
+        _ => panic!("specified angle is not supported"),
     }
+}
+
+/// Visit every co-occurring pixel pair the GLCM counts, as (first, second, values).
+///
+/// Shared by the matrix and its saliency back-projection, so the two can never disagree
+/// about which pairs exist. Every pixel is a candidate first pixel; a pair is skipped
+/// only if its second pixel falls outside the image. (The previous loop ran over
+/// `0..rows-d` x `0..cols-d` for every angle, dropping whole valid rows/columns, and at
+/// 135 degrees `j - d` wrapped for the first `d` columns; the bounds check also compared
+/// rows against the width.)
+///
+/// A pair is excluded if either pixel is masked (mask == 1) or, with `omit_zeros`, if
+/// either pixel is 0 -- the background is outside the ROI, as with a PyRadiomics mask.
+/// (Previously only pairs with BOTH pixels 0 were dropped, so tissue/background pairs
+/// still entered the matrix.)
+pub fn for_each_glcm_pair<F>(image: &ArrayViewD<u8>, angle: u16, distance: usize, omit_zeros: bool,
+                             mask: &Option<ArrayViewD<u8>>, mut visit: F)
+where
+    F: FnMut((usize, usize), (usize, usize), u8, u8),
+{
     if distance < 1 {
         panic!("distance cannot be smaller than 1");
     }
-    let width = image.shape()[1];
-    let height = image.shape()[0];
-    let mut glcm = Array2::zeros((256, 256));
-    for i in 0..height-distance {
-        for j in 0..width-distance {
-            let first_pixel = image[[i, j]];
-            let i_index = match angle {
-                0 => i,
-                45 => i + distance,
-                90 => i + distance,
-                135 => i + distance,
-                _ => panic!("invalid angle")
-            };
-            let j_index = match angle {
-                0 => j + distance,
-                45 => j + distance,
-                90 => j,
-                135 => j - distance,
-                _ => panic!("invalid angle")
-            };
-            if i_index < 0 || i_index >= width || j_index < 0 || j_index >= height {
+    let (dr, dc) = glcm_offset(angle, distance);
+    let rows = image.shape()[0] as isize;
+    let cols = image.shape()[1] as isize;
+    for r in 0..rows {
+        for c in 0..cols {
+            let (r2, c2) = (r + dr, c + dc);
+            if r2 < 0 || r2 >= rows || c2 < 0 || c2 >= cols {
                 continue;
             }
-            let second_pixel = image[[i_index, j_index]];
-            if omit_zeros && first_pixel == 0 && second_pixel == 0 {
+            let first = (r as usize, c as usize);
+            let second = (r2 as usize, c2 as usize);
+            let v1 = image[[first.0, first.1]];
+            let v2 = image[[second.0, second.1]];
+            if omit_zeros && (v1 == 0 || v2 == 0) {
                 continue;
             }
-            if let Some(mask_view) = &mask {
-                if mask_view[[i, j]] == 1 || mask_view[[i_index, j_index]] == 1 {
+            if let Some(m) = mask {
+                if m[[first.0, first.1]] == 1 || m[[second.0, second.1]] == 1 {
                     continue;
                 }
             }
-            glcm[[first_pixel as usize, second_pixel as usize]] += 1;
+            visit(first, second, v1, v2);
         }
     }
+}
+
+pub fn glcm(image: ArrayViewD<u8>, angle: u16, distance: usize, omit_zeros: bool, mask: Option<ArrayViewD<u8>>) -> Array2<u32> {
+    let mut glcm = Array2::zeros((256, 256));
+    for_each_glcm_pair(&image, angle, distance, omit_zeros, &mask, |_, _, v1, v2| {
+        glcm[[v1 as usize, v2 as usize]] += 1;
+    });
     glcm
 }

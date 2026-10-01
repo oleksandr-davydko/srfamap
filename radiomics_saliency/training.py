@@ -8,7 +8,7 @@ from sklearn.metrics import matthews_corrcoef, f1_score, accuracy_score, classif
 from tqdm import tqdm
 
 from radiomics_saliency import config
-from radiomics_saliency.feature_extraction import generate_features
+from radiomics_saliency.feature_extraction import FEATURE_VERSION, generate_features
 from radiomics_saliency.models import get_model
 
 
@@ -137,6 +137,29 @@ class ModelTrainer:
         print(test_report)
 
 
+def _check_feature_version(model_path, skip_training):
+    """Refuse cached features or weights produced by older texture-feature definitions.
+
+    Anything already in ``model_path`` -- feature caches, or the weights a skip-training
+    run would load -- must come from the current FEATURE_VERSION. A directory written
+    before versioning has no stamp and counts as version 1. Reusing it would pair a model
+    trained on the old features with features computed by the new layers, and every
+    saliency map, RFAM ranking and retrain built on top would be silently inconsistent.
+    """
+    has_cache = os.path.exists(f'{model_path}/features_cache.pt')
+    loads_weights = skip_training and os.path.exists(f'{model_path}/weights.pth')
+    if not (has_cache or loads_weights):
+        return
+    stamp = f'{model_path}/feature_version.json'
+    found = json.load(open(stamp)).get('feature_version', 1) if os.path.exists(stamp) else 1
+    if found != FEATURE_VERSION:
+        raise RuntimeError(
+            f'{model_path} holds features/weights from texture-feature definition version '
+            f'{found}, but the code is at version {FEATURE_VERSION}. They cannot be reused: '
+            f'run into a fresh results directory (or delete this split\'s caches, weights '
+            f'and maps) so the base model is retrained on the current features.')
+
+
 def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_images,
                               test_labels, extraction_parameters, device, model_path,
                               feature_count, unique_labels, skip_training,
@@ -144,6 +167,7 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
     """
     Train a model on the given images and return the model, trainer, features, and statistics.
     """
+    _check_feature_version(model_path, skip_training)
     # Generate or load features
     if (os.path.exists(f'{model_path}/features_cache.pt') and
             os.path.exists(f'{model_path}/test_features_cache.pt') and
@@ -176,6 +200,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
             torch.save(test_features, f'{model_path}/test_features_cache.pt')
             torch.save(m, f'{model_path}/mean_cache.pt')
             torch.save(s, f'{model_path}/std_cache.pt')
+            with open(f'{model_path}/feature_version.json', 'w') as f:
+                json.dump({'feature_version': FEATURE_VERSION}, f)
     feature_count = features.shape[1]
     # Create and train model
     model = get_model(model_type_name, device, feature_count, len(unique_labels))

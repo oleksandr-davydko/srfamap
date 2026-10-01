@@ -12,9 +12,27 @@ from nn.pytorch.radiomics.ngtdm import NgtdmFeatures
 
 from radiomics_saliency import config
 
+# Version of the texture-feature definitions. Bump it whenever a layer's output changes,
+# so cached features, weights and maps produced by the old definitions are refused rather
+# than silently mixed with new ones (see training.train_and_evaluate_model).
+#   1: original release.
+#   2: GLCM marginals corrected (Correlation, IMC1, MCC, SumSquares changed), ClusterTendency,
+#      Contrast, JointAverage and MaximumProbability computed on p(i, j) instead of raw
+#      counts, Idn and InverseVariance set to the PyRadiomics formulas, and the batched
+#      output no longer interleaves examples. GLRLM RunPercentage and GLSZM ZonePercentage
+#      take Np from the matrix instead of a constant / the matrix size, and NGTDM uses
+#      p_i = n_i / Nvp and sums Busyness, Complexity and Strength over present grey levels
+#      only. Every feature of all five layers now matches PyRadiomics on identical
+#      matrices (tests/test_texture_layers_vs_pyradiomics.py). The radiomics_rs matrices
+#      were corrected in the same version -- GLCM pairs at the image edges and pairs
+#      touching background, GLSZM zone-size column off by one, GLDM centre no longer
+#      counted as its own dependent, NGTDM s_i no longer overflowing u8 -- and now equal
+#      PyRadiomics' own matrices (tests/test_texture_matrices_vs_pyradiomics.py).
+FEATURE_VERSION = 2
+
 method_to_layer_dict = {
     'glcm': GlcmFeatures,
-    'glrlm': lambda: GlrlmFeatures(64 * 64),
+    'glrlm': GlrlmFeatures,
     'glszm': GlszmFeatures,
     'gldm': GldmFeatures,
     'ngtdm': NgtdmFeatures,

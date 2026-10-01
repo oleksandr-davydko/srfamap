@@ -383,25 +383,33 @@ class SaliencyMapGenerator:
             'sparseness': []
         }
         relative_input_stability = quantus.RelativeInputStability(
-            nr_samples=2
+            nr_samples=2,
+            perturb_func=rounded_gaussian_noise,
+            perturb_func_kwargs={'sigma': config.ris_noise_sigma},
         )
         sparseness = quantus.Sparseness()
         self.wrapped_model.eval()
         width, height = images.shape[1:]
 
         for i in tqdm(range(images.shape[0])):
-            # Scale the faithfulness subset to the map's own support: 1/20 of the non-zero
-            # attribution pixels, over 20 runs. The previous nr_runs=10 / subset_size=1
-            # setting estimated a Pearson correlation from only 10 single-pixel black-outs,
-            # which for a global-texture model produces noise-level logit deltas and a very
-            # high-variance (often spuriously negative) correlation. Perturbing a patch
-            # drawn from the attributed region makes each logit delta measurable and the
-            # estimate far more stable.
-            # The subset is capped at height-1 because quantus asserts subset_size < the
-            # last input dimension for our (1, width, height) layout (it raises ValueError
-            # otherwise); dense maps therefore saturate at that cap.
+            # Perturb half of the map's own attributed (non-zero) pixels per run, over 20
+            # runs. Each run draws a different random half, so the 20 (attribution-sum,
+            # logit-delta) pairs still vary enough to correlate -- perturbing ALL attributed
+            # pixels every run would make every run identical (zero variance, undefined
+            # correlation), which is why FaithfulnessCorrelation needs a subset smaller
+            # than the full attributed set, not equal to it.
+            #
+            # x_batch/a_batch are passed as (1, 1, width, height) -- a real channel axis --
+            # because quantus's own size assertion (assert_value_smaller_than_input_size)
+            # reads shape[2:] and silently assumes a 4D (batch, channel, H, W) layout; fed a
+            # bare (1, width, height) 3D array it read shape[2:] as just (height,), capping
+            # subset_size at height-1=255 regardless of how many pixels were attributed --
+            # roughly 1.5% of the map's support, not the intended fraction. With the channel
+            # axis present, shape[2:] is (width, height) and the cap is the true pixel count.
+            # ExplanationWrapper.forward and the two pertrubation callbacks below squeeze
+            # this axis back out before the image reaches PyRadiomics feature extraction.
             nonzero = int(np.count_nonzero(maps[i]))
-            subset_size = min(max(1, nonzero // 20), height - 1)
+            subset_size = min(max(1, nonzero // 2), width * height - 1)
             faithfulness_correlation = quantus.FaithfulnessCorrelation(
                 nr_runs=20,
                 subset_size=subset_size,
@@ -422,9 +430,9 @@ class SaliencyMapGenerator:
                 try:
                     metric_value = executor(
                         self.wrapped_model,
-                        x_batch=images[i].reshape(1, width, height).astype('float64'),
+                        x_batch=images[i].reshape(1, 1, width, height).astype('float64'),
                         y_batch=labels[i],
-                        a_batch=maps[i].reshape(1, width, height),
+                        a_batch=maps[i].reshape(1, 1, width, height),
                         channel_first=True,
                         explain_func=explain_func if metric_name == 'relativeInputStability' else None)
                     metrics[metric_name].append(np.mean(metric_value))
@@ -433,6 +441,23 @@ class SaliencyMapGenerator:
                     metrics[metric_name].append(None)
 
         return metrics
+
+
+def rounded_gaussian_noise(arr, indices, sigma, **kwargs):
+    """Relative Input Stability perturbation that survives 8-bit discretisation.
+
+    Adds N(0, sigma) noise in grey levels, rounded to whole levels, to every tissue pixel
+    (value > 0) and clips to [1, 255]. Background pixels stay exactly 0: the tissue mask is
+    derived from ``image > 0`` for RFAM extraction and ROAR selection, so letting noise
+    lift background above 0 would change the mask rather than the image, and RIS would
+    then measure that instead of input stability.
+
+    quantus calls this with a flattened ``(batch, pixels)`` array and indices covering
+    every pixel; ``indices`` and extra keywords (quantus passes ``upper_bound``) are
+    accepted and ignored because the whole image is always perturbed.
+    """
+    noise = np.rint(np.random.normal(0.0, sigma, size=arr.shape))
+    return np.where(arr > 0, np.clip(arr + noise, 1, 255), arr)
 
 
 def _place_feature_map(feature_map, feature_image, image):
@@ -479,7 +504,9 @@ def generate_and_cache_saliency_maps(images, predicted_labels, saliency_map_gene
     Returns:
         Array of saliency maps
     """
-    if os.path.exists(cache_path):
+    # --regenerate-saliency ignores an existing cache and overwrites it, e.g. after a fix
+    # to the attribution path that leaves the base model valid.
+    if os.path.exists(cache_path) and not kwargs.get('regenerate_saliency', False):
         return np.load(cache_path)
 
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)

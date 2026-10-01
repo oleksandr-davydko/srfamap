@@ -54,3 +54,20 @@ activation_bin_width = 5
 # through the bounding-box padding branch and lands misaligned with the source pixels. 3
 # returns a full-size map.
 activation_kernel_radius = 3
+
+# Standard deviation, in 8-bit grey levels, of the Gaussian input perturbation used by the
+# Relative Input Stability metric. quantus' default -- uniform noise in [0.02, 0.2] --
+# never survives the pipeline: both explanation paths and the model's feature extraction
+# work on uint8 images, so +0.2 truncates back to the original pixel and the perturbed
+# explanation is identical to the original (RIS exactly 0 for most images). The noise is
+# rounded to whole grey levels, so it is always visible after discretisation.
+#
+# sigma 10 is chosen so the perturbation reaches BOTH explanation paths. The classifier
+# (and so SMM) reads all 256 grey levels and sees almost any change, but RFAM bins at
+# activation_bin_width=5, which absorbs sub-bin noise: measured on 200 kermany images, the
+# share of tissue pixels that change RFAM bin is 31% at sigma 2, 63% at 5 and 80% at 10.
+# A small sigma would therefore make RFAM look stable through quantisation rather than
+# through the explanation itself. The price is realism: the images' own acquisition noise
+# is ~1.5 grey levels (wavelet MAD; p90 2.3), so sigma 10 is several times larger, and
+# more perturbations flip the prediction, which RIS records as NaN.
+ris_noise_sigma = 10.0
