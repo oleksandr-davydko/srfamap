@@ -54,6 +54,24 @@ class StatisticalRadiomicMLP(torch.nn.Module):
                 layers.append(torch.nn.Dropout(0.2))
         layers.append(torch.nn.Linear(self.hidden_size, n_classes))
         self.classification_model = torch.nn.Sequential(*layers)
+        self.reset_parameters_kaiming()
+
+    def reset_parameters_kaiming(self) -> None:
+        """He (Kaiming) normal init, fan-in mode, zero biases.
+
+        PyTorch's Linear default is kaiming_uniform with a=sqrt(5) -- weight std
+        1/sqrt(3 fan_in), tuned for no particular activation -- which shrinks the signal
+        through every ReLU block. He init for ReLU (std sqrt(2/fan_in)) keeps activation
+        variance roughly constant with depth. The classifier head has no ReLU after it, so
+        it gets unit gain. Draws come from torch's global generator: seed it before
+        constructing the model (training.train_and_evaluate_model does) to make the
+        initial weights reproducible.
+        """
+        linears = [m for m in self.classification_model if isinstance(m, torch.nn.Linear)]
+        for i, layer in enumerate(linears):
+            nonlinearity = 'relu' if i < len(linears) - 1 else 'linear'
+            torch.nn.init.kaiming_normal_(layer.weight, mode='fan_in', nonlinearity=nonlinearity)
+            torch.nn.init.zeros_(layer.bias)
 
     """
     Pre inits MLP by calculating min and max values of resulting statistical radiomic features 

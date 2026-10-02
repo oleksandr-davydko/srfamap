@@ -163,9 +163,15 @@ def _check_feature_version(model_path, skip_training):
 def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_images,
                               test_labels, extraction_parameters, device, model_path,
                               feature_count, unique_labels, skip_training,
-                              model_type_name, masks=None, test_masks=None):
+                              model_type_name, masks=None, test_masks=None, init_seed=None):
     """
     Train a model on the given images and return the model, trainer, features, and statistics.
+
+    ``init_seed`` seeds torch's global generator immediately before the model is built,
+    which fixes the initial weights and the dropout mask sequence. The pipeline passes the
+    Monte-Carlo split index, so the base model and every ROAR/KAR retrain of one split
+    start from identical weights: a gap between two conditions of a split cannot come
+    from one of them drawing a worse initialisation. None leaves the generator unseeded.
     """
     _check_feature_version(model_path, skip_training)
     # Generate or load features
@@ -204,6 +210,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                 json.dump({'feature_version': FEATURE_VERSION}, f)
     feature_count = features.shape[1]
     # Create and train model
+    if init_seed is not None:
+        torch.manual_seed(int(init_seed))
     model = get_model(model_type_name, device, feature_count, len(unique_labels))
     model.to(device).to(torch.float)
     model_trainer = ModelTrainer(model, device, features, labels, indices_train, indices_dev,
@@ -211,6 +219,9 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                                  config.train_batch_size)
 
     if not skip_training:
+        with open(f'{model_path}/init.json', 'w') as f:
+            json.dump({'init': 'kaiming_normal_fan_in',
+                       'init_seed': None if init_seed is None else int(init_seed)}, f)
         model_trainer.train_model()
     else:
         model_trainer.model.load_state_dict(
