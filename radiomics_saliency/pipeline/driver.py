@@ -104,7 +104,7 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
         indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
         device=device, model_path=model_path, extraction_parameters=extraction_parameters,
         unique_labels=unique_labels, skip_training=skip_base_training,
-        model_type_name=kwargs['model_type_name'], init_seed=random_seed)
+        model_type_name=kwargs['model_type_name'])
     feature_count = model_features.shape[1]
 
     if not (run_saliency or run_roar or run_metrics):
@@ -215,8 +215,7 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
             indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
             device=device, model_path=model_path, extraction_parameters=extraction_parameters,
             unique_labels=unique_labels, skip_training=bool(kwargs.get('skip_training', False)),
-            model_type_name=kwargs['model_type_name'],
-            init_seed=int(kwargs.get('random_seed', 0)))
+            model_type_name=kwargs['model_type_name'])
 
     model, model_trainer, model_features, test_features, m, s = router.dispatch(
         'train', images=images, labels=labels, indices_train=indices_train,

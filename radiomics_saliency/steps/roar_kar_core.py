@@ -199,8 +199,7 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
         images, labels, indices_train, indices_dev, test_images, test_labels,
         extraction_parameters, device, roar_dir, feature_count,
         unique_labels, False if roar_only else skip_training, model_type_name,
-        masks=exclusion_masks, test_masks=test_exclusion_masks,
-        init_seed=random_seed,   # same initial weights as this split's base model
+        masks=exclusion_masks, test_masks=test_exclusion_masks
     )
 
     print(f'Retrained model evaluation completed. Metrics saved to {roar_dir}.')

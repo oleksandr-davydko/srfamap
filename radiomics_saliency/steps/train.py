@@ -12,11 +12,10 @@ from radiomics_saliency.training import train_and_evaluate_model
 def run(images, labels, indices_train, indices_dev, test_images, test_labels,
         device, model_path, extraction_parameters, unique_labels, *,
         skip_training: bool, model_type_name: str,
-        feature_count=None, masks=None, test_masks=None, init_seed=None):
+        feature_count=None, masks=None, test_masks=None):
     """Returns (model, model_trainer, features, test_features, m, s), same as
     train_and_evaluate_model."""
     return train_and_evaluate_model(
         images, labels, indices_train, indices_dev, test_images, test_labels,
         extraction_parameters, device, model_path, feature_count, unique_labels,
-        skip_training, model_type_name, masks=masks, test_masks=test_masks,
-        init_seed=init_seed)
+        skip_training, model_type_name, masks=masks, test_masks=test_masks)
