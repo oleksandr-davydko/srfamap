@@ -67,6 +67,10 @@ if __name__ == '__main__':
                              'Lowering it constrains capacity. Cached base weights are '
                              'architecture specific, so a run at a different width needs '
                              'its own --resultdir and regenerates its own saliency maps.')
+    parser.add_argument('--dropout', type=float, default=0.2,
+                        help='Dropout probability after every hidden block but the last '
+                             '(default: 0.2, the rate every existing result tree was '
+                             'trained with). See config.mlp_dropout.')
     parser.add_argument('--hidden-layers', type=int, default=4,
                         help='Number of hidden layers of the MLP (default: 4, the depth '
                              'every existing result tree was trained at). Doubling it '
@@ -215,6 +219,7 @@ if __name__ == '__main__':
     config.device = torch.device(f'cuda:{args.device}')
     config.mlp_hidden_size = args.hidden_size
     config.mlp_hidden_layers = args.hidden_layers
+    config.mlp_dropout = args.dropout
     config.train_batch_size = args.batch_size
     config.activation_bin_width = args.activation_bin_width
     config.activation_kernel_radius = args.activation_kernel_radius

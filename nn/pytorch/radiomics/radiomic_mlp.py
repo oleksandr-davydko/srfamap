@@ -29,7 +29,7 @@ class StatisticalRadiomicTransformer(torch.nn.Module):
 
 class StatisticalRadiomicMLP(torch.nn.Module):
     def __init__(self, device, in_features: int, n_classes: int = 2,
-                 hidden_size: int = 128, hidden_layers: int = 4) -> None:
+                 hidden_size: int = 128, hidden_layers: int = 4, dropout: float = 0.2) -> None:
         super().__init__()
         self.mins = None
         self.maxs = None
@@ -41,7 +41,8 @@ class StatisticalRadiomicMLP(torch.nn.Module):
             raise ValueError(f'hidden_layers must be >= 1, got {hidden_layers}')
         # Built rather than written out so depth is a parameter. At the default of 4 this
         # is byte-for-byte the architecture every existing result tree was trained under:
-        # every hidden block is Linear -> ReLU -> Dropout(0.2) except the last, which has
+        # every hidden block is Linear -> ReLU -> Dropout(dropout, default 0.2) except the
+        # last, which has
         # no dropout, followed by the classifier head. Keeping the "no dropout on the
         # final hidden block" rule means a deeper net stays a strict extension of the
         # shallow one rather than a differently regularised model.
@@ -51,7 +52,7 @@ class StatisticalRadiomicMLP(torch.nn.Module):
                 self.input_size if i == 0 else self.hidden_size, self.hidden_size))
             layers.append(torch.nn.ReLU())
             if i < hidden_layers - 1:
-                layers.append(torch.nn.Dropout(0.2))
+                layers.append(torch.nn.Dropout(dropout))
         layers.append(torch.nn.Linear(self.hidden_size, n_classes))
         self.classification_model = torch.nn.Sequential(*layers)
 

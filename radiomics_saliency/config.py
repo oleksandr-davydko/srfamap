@@ -21,6 +21,11 @@ mlp_hidden_size = 128
 # needs its own result tree and its own saliency maps.
 mlp_hidden_layers = 4
 
+# Dropout probability after every hidden block but the last. 0.2 is what every existing
+# result tree was trained with. It does not change the weight shapes, but a model trained
+# at another rate is a different model, so it belongs in its own result tree too.
+mlp_dropout = 0.2
+
 # Mini-batch size for base training AND for every ROAR/KAR retrain, so a run is internally
 # consistent. 60 is what the result trees up to 18_08_2026 were trained at; it is NOT a
 # free parameter to tune per condition, because the retrain protocol has to match the base.

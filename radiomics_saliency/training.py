@@ -288,7 +288,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
             json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'seed': seed,
                        'selection_criterion': config.selection_criterion,
                        'class_weighting': config.class_weighting,
-                       'warmup_epochs': int(config.warmup_epochs)}, f)
+                       'warmup_epochs': int(config.warmup_epochs),
+                       'dropout': float(config.mlp_dropout)}, f)
         model_trainer.train_model()
     else:
         model_trainer.model.load_state_dict(

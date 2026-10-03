@@ -122,3 +122,25 @@ def test_selected_epoch_is_recorded(tmp_path, criterion):
     trainer = _trainer(tmp_path)
     trainer.train_model()
     assert json.load(open(tmp_path / 'validation.json'))['epoch'] >= 1
+
+
+def _dropout_rates(model):
+    return [m.p for m in model.classification_model if isinstance(m, torch.nn.Dropout)]
+
+
+def test_dropout_defaults_to_the_original_rate():
+    assert config.mlp_dropout == 0.2
+    assert _dropout_rates(get_model('mlp', 'cpu', 16, 2, hidden_size=8, hidden_layers=4)) == [0.2] * 3
+
+
+def test_dropout_follows_config():
+    saved = config.mlp_dropout
+    try:
+        config.mlp_dropout = 0.5
+        model = get_model('mlp', 'cpu', 16, 2, hidden_size=8, hidden_layers=4)
+        assert _dropout_rates(model) == [0.5] * 3
+        # weight shapes are unchanged, so a 0.5 model loads a 0.2 model's state dict
+        model.load_state_dict(get_model('mlp', 'cpu', 16, 2, hidden_size=8, hidden_layers=4,
+                                        dropout=0.2).state_dict())
+    finally:
+        config.mlp_dropout = saved
