@@ -58,6 +58,12 @@ The script exposes the following command-line arguments:
 - `--skip-saliency-generation`: Skip generating train/dev/test saliency maps and reuse the cached `.npy` maps from a previous run. Required if the ROAR or metrics steps are enabled but saliency generation is skipped.
 - `--skip-roar`: Skip the ROAR (remove top-saliency pixels and retrain) step.
 - `--skip-metrics`: Skip activation map generation, visualization, and faithfulness metric computation.
+- `--activation-method {sliding,vuong}`: How radiomic feature activation maps (RFAM) are built. `sliding` (default): every ROI pixel gets the feature value of the kernel around it (the enhanced RFAM). `vuong`: Vuong et al. 2020 (doi:10.3389/fonc.2020.578895) -- non-overlapping patches, patches with few ROI pixels dropped, the classifier's own feature definitions, binarised at the training median of the global feature. Maps, ROAR/KAR directories (`retrained_rfam<rank>_<variant>_...`) and metrics files (`faithfulness_<variant>.csv`) carry the variant, so both can run against one model.
+- `--activation-backend {radiomics_rs,pyradiomics}`: Sliding-window implementation. `radiomics_rs` (default) builds kernel matrices in Rust and features in batched torch; `pyradiomics` reproduces result trees made before 2026-10-03 (use with `--activation-bin-width 5`).
+- `--activation-bin-width`: Grey-level bin width of sliding-window RFAMs. Default `1` = the classifier's grey levels.
+- `--activation-kernel-radius`: Sliding-window kernel radius. Default `3` (7x7).
+- `--activation-median-threshold`: Binarise sliding-window RFAMs at the training median, as Vuong et al. do (Vuong maps are always binary).
+- `--vuong-patch-size`, `--vuong-min-roi-fraction`: Vuong patch side (default `7`; the paper used 3) and the minimum share of ROI pixels a kept patch needs (default `1/3`, the paper's 9 of 27).
 - `--eg-baseline-chunk`: Number of Expected-Gradients baselines whose Integrated Gradients are computed in a single batched call during saliency generation. Higher values are faster but use more GPU memory; `1` disables batching (one call per baseline). Automatically falls back to `1` on an out-of-memory error. Default: `4`.
 
 ## Dataset-Specific Inputs

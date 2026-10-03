@@ -13,6 +13,7 @@ from sklearn.model_selection import train_test_split
 from data.datasets import (heldout_is_drawn, load_dataset_with_heldout_test,
                            official_train_size, subsample_loaded_dataset)
 from radiomics_saliency import config
+from radiomics_saliency.engines import rfam_engine
 from radiomics_saliency.experiment import run_experiment
 from radiomics_saliency.pipeline.driver import run_single_step
 
@@ -134,7 +135,7 @@ if __name__ == '__main__':
                              'Integrated-Gradients attribution maps, default) or activation '
                              '(the radiomic feature activation maps, RFAM). Everything else '
                              'about the run is identical, so the two are directly comparable. '
-                             'Activation runs write to <prefix>_rfam<rank>_<sign>_p<percent>/ '
+                             'Activation runs write to <prefix>_rfam<rank>_<variant>_<sign>_p<percent>/ '
                              'and build train/dev RFAM caches on first use. NOTE that an RFAM '
                              'holds feature VALUES, not signed attributions, and is '
                              'non-negative for most features: the negative-side half of '
@@ -145,16 +146,41 @@ if __name__ == '__main__':
                              "features' activation maps to rank on (1 = the single most "
                              'attributed feature, default). Caches always hold all three, so '
                              'switching rank costs no recomputation.')
-    parser.add_argument('--activation-bin-width', type=float, default=5,
-                        help='Grey-level bin width for the voxel-based extraction behind the '
-                             "activation maps (default: 5). PyRadiomics' own default of 25 "
-                             'leaves ~10 levels on an 8-bit image and typically one level per '
-                             'kernel, which collapses every texture feature to a constant and '
-                             'makes the map unrankable. Raise only with a reason.')
-    parser.add_argument('--activation-kernel-radius', type=int, default=3,
-                        help='Kernel radius for the voxel-based extraction behind the activation '
-                             'maps (default: 3). A radius of 1 returns a map narrower than the '
-                             'image, which is then padded back and lands misaligned.')
+    parser.add_argument('--activation-method', choices=['sliding', 'vuong'], default=None,
+                        help="How RFAM local features are taken (config.activation_method, "
+                             "default 'sliding'). sliding: a value for every ROI pixel from the "
+                             'kernel around it -- the enhanced RFAM. vuong: Vuong et al. 2020 '
+                             '(doi:10.3389/fonc.2020.578895) -- non-overlapping patches '
+                             '(--vuong-patch-size), patches with few ROI pixels dropped, the '
+                             "classifier's own feature definitions, binarised at the training "
+                             'median of the global feature. Maps, ROAR/KAR directories and '
+                             'metrics files carry the variant (rfam_engine.rfam_variant), so '
+                             'both can run against one model.')
+    parser.add_argument('--activation-backend', choices=['radiomics_rs', 'pyradiomics'], default=None,
+                        help="Sliding-window RFAM implementation (config.activation_backend, "
+                             "default 'radiomics_rs'). pyradiomics reproduces result trees made "
+                             'before 2026-10-03 (with --activation-bin-width 5).')
+    parser.add_argument('--activation-bin-width', type=float, default=None,
+                        help='Grey-level bin width of sliding-window RFAMs '
+                             '(config.activation_bin_width, default 1 = the classifier\'s levels). '
+                             "PyRadiomics' own default of 25 leaves ~10 levels on an 8-bit image "
+                             'and typically one level per kernel, which collapses every texture '
+                             'feature to a constant and makes the map unrankable. Vuong maps '
+                             'always use the classifier\'s levels.')
+    parser.add_argument('--activation-kernel-radius', type=int, default=None,
+                        help='Kernel radius of sliding-window RFAMs (config.activation_kernel_radius, '
+                             'default 3, i.e. 7x7). With the pyradiomics backend a radius of 1 '
+                             'returns a map narrower than the image, padded back misaligned.')
+    parser.add_argument('--activation-median-threshold', action='store_true',
+                        help='Binarise sliding-window RFAMs at the training median of the global '
+                             "feature, as Vuong et al. do (config.activation_median_threshold). "
+                             'Vuong maps are always binarised.')
+    parser.add_argument('--vuong-patch-size', type=int, default=None,
+                        help="Side of Vuong RFAM patches (config.vuong_patch_size, default 7; the "
+                             'paper used 3x3x3 at texture distance 1).')
+    parser.add_argument('--vuong-min-roi-fraction', type=float, default=None,
+                        help='Vuong patches with a smaller share of ROI pixels are dropped '
+                             '(config.vuong_min_roi_fraction, default 1/3 = the paper\'s 9 of 27).')
     parser.add_argument('--regenerate-saliency', action='store_true',
                         help='Recompute the train/dev/test saliency maps even when cached maps '
                              'exist, overwriting them. For changes to the attribution path '
@@ -225,8 +251,12 @@ if __name__ == '__main__':
     config.mlp_hidden_layers = args.hidden_layers
     config.mlp_dropout = args.dropout
     config.train_batch_size = args.batch_size
-    config.activation_bin_width = args.activation_bin_width
-    config.activation_kernel_radius = args.activation_kernel_radius
+    rfam_engine.configure(method=args.activation_method, backend=args.activation_backend,
+                          bin_width=args.activation_bin_width, kernel_radius=args.activation_kernel_radius,
+                          median_threshold=args.activation_median_threshold or None,
+                          patch_size=args.vuong_patch_size, min_roi_fraction=args.vuong_min_roi_fraction)
+    print(f'RFAM variant: {config.activation_method} '
+          f'({rfam_engine.rfam_variant() or "legacy pyradiomics"})')
     config.ris_noise_sigma = args.ris_sigma
     config.selection_criterion = args.select_on
     config.class_weighting = args.class_weights

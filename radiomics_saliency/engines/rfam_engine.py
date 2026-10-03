@@ -38,24 +38,72 @@ from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator
 MAX_ACTIVATION_RANK = 3
 
 
+def configure(method=None, backend=None, bin_width=None, kernel_radius=None, median_threshold=None,
+              patch_size=None, min_roi_fraction=None):
+    """Set the RFAM variant from command-line options; an option left as None keeps
+    config.py's value. Rejects combinations that would silently not mean what they say."""
+    for attribute, value in [('activation_method', method), ('activation_backend', backend),
+                             ('activation_bin_width', bin_width), ('activation_kernel_radius', kernel_radius),
+                             ('activation_median_threshold', median_threshold),
+                             ('vuong_patch_size', patch_size), ('vuong_min_roi_fraction', min_roi_fraction)]:
+        if value is not None:
+            setattr(config, attribute, value)
+    if config.activation_method not in ('sliding', 'vuong'):
+        raise ValueError(f'unknown activation_method {config.activation_method!r}')
+    if config.activation_backend not in ('radiomics_rs', 'pyradiomics'):
+        raise ValueError(f'unknown activation_backend {config.activation_backend!r}')
+    if config.activation_method == 'vuong':
+        ignored = [name for name, value in [('backend', backend), ('bin_width', bin_width),
+                                             ('kernel_radius', kernel_radius)] if value is not None]
+        if ignored:
+            raise ValueError(f"Vuong RFAMs use the classifier's levels and definitions and fixed "
+                             f'patches; {", ".join(ignored)} would be ignored -- drop them.')
+        if config.vuong_patch_size < 1 or not 0 <= config.vuong_min_roi_fraction <= 1:
+            raise ValueError('vuong_patch_size must be >= 1 and vuong_min_roi_fraction in [0, 1]')
+    elif patch_size is not None or min_roi_fraction is not None:
+        raise ValueError('vuong_patch_size / vuong_min_roi_fraction apply only to activation_method vuong')
+
+
+def _variant_parts():
+    """(core label, binary) of the configured RFAM variant; core is '' for the
+    PyRadiomics sliding-window maps at the settings every archive before 2026-10-03 used
+    (binWidth 5, kernel radius 3)."""
+    if config.activation_method == 'vuong':
+        fraction = '' if abs(config.vuong_min_roi_fraction - 1 / 3) < 1e-12 else f'_f{config.vuong_min_roi_fraction:g}'
+        return f'vuong_p{config.vuong_patch_size}{fraction}', True
+    if config.activation_method != 'sliding':
+        raise ValueError(f'unknown activation_method {config.activation_method!r}')
+    backend = 'pyrad' if config.activation_backend == 'pyradiomics' else 'rs'
+    legacy = (backend == 'pyrad' and config.activation_bin_width == 5 and config.activation_kernel_radius == 3)
+    core = '' if legacy else f'{backend}_bw{config.activation_bin_width:g}_r{config.activation_kernel_radius}'
+    return core, bool(config.activation_median_threshold)
+
+
+def rfam_variant() -> str:
+    """Short label of how RFAMs are built (config.activation_*, vuong_*), shared by every
+    name that depends on it -- map caches, ROAR/KAR result directories, metrics outputs --
+    so results of different RFAM variants never overwrite or masquerade as each other:
+    'rs_bw1_r3' (sliding window, radiomics_rs, binWidth 1, radius 3), 'rs_bw1_r3_bin'
+    (the same, median-thresholded), 'vuong_p7' (Vuong patches of 7, always binary), and ''
+    for the legacy PyRadiomics maps, so existing result trees keep their names."""
+    core, binary = _variant_parts()
+    if config.activation_method == 'vuong' or not binary:
+        return core
+    return f'{core}_bin' if core else 'bin'
+
+
 def rank_file_path(model_path: str, split: str, rank: int) -> str:
     """The one place this naming formula is written. ``steps/rfam.py`` (which writes
     these files) and ``steps/roar_kar_core.py`` (which reads one, when ranking on
     activation maps) both call this instead of hand-building the string, so generator
     and consumer can never drift apart.
 
-    The name encodes how the map was made, so changing any RFAM setting never picks up a
-    cache built another way. PyRadiomics' raw maps at the settings every existing archive
-    used (binWidth 5, kernel radius 3) keep their original name, so those archives stay
-    readable."""
-    if config.activation_method == 'vuong':
-        return f'{model_path}/maps/{split}_activation_rank{int(rank)}_vuong_p{config.vuong_patch_size}_binary.npy'
-    if config.activation_method != 'sliding':
-        raise ValueError(f'unknown activation_method {config.activation_method!r}')
-    backend = 'pyrad' if config.activation_backend == 'pyradiomics' else 'rs'
-    legacy = (backend == 'pyrad' and config.activation_bin_width == 5 and config.activation_kernel_radius == 3)
-    tag = '' if legacy else f'_{backend}_bw{config.activation_bin_width:g}_r{config.activation_kernel_radius}'
-    kind = 'binary' if config.activation_median_threshold else 'raw'
+    The name encodes the RFAM variant (``rfam_variant``), so changing any RFAM setting
+    never picks up a cache built another way; legacy PyRadiomics maps keep their original
+    name."""
+    core, binary = _variant_parts()
+    tag = f'_{core}' if core else ''
+    kind = 'binary' if binary else 'raw'
     return f'{model_path}/maps/{split}_activation_rank{int(rank)}{tag}_{kind}.npy'
 
 

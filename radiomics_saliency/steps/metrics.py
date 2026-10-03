@@ -3,7 +3,8 @@
 Visualizes the test-set saliency map and the top-3 RFAM ranks as PNG overlays, then
 computes faithfulness/stability/sparseness metrics (via
 ``SaliencyMapGenerator.compute_map_metrics``) for the saliency map (SMM) and each RFAM
-rank (AMM1/2/3), writing ``faithfulness.csv``.
+rank (AMM1/2/3), writing ``faithfulness.csv`` (``faithfulness_<variant>.csv`` for any RFAM
+variant but the legacy PyRadiomics one; see ``rfam_engine.rfam_variant``).
 
 Reads ``rfam_test_maps`` as a ``{rank: (N,H,W) array}`` dict (ranks 1..3 required) instead
 of the old code's ``test_activation_maps[:, 0/1/2]`` slices of one combined array -- the
@@ -16,6 +17,7 @@ import numpy as np
 import pandas as pd
 from skimage.color import gray2rgba
 
+from radiomics_saliency.engines import rfam_engine
 from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator
 from radiomics_saliency.feature_extraction import generate_features
 from radiomics_saliency.visualization import blend_image_with_mask
@@ -31,11 +33,17 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
                 f'is missing. The caller must request ranks_test={{1,2,3}} from '
                 f'steps.rfam.run before calling this step.')
 
+    # Outputs that depend on how the RFAMs were built carry the variant, so metrics of
+    # different variants on one model sit side by side; legacy PyRadiomics RFAMs ('')
+    # keep the original names.
+    label = rfam_engine.rfam_variant()
+    variant = f'_{label}' if label else ''
+
     print('Saving saliency map visualizations...')
     os.makedirs(f'{model_path}/maps/saliency', exist_ok=True)
-    os.makedirs(f'{model_path}/maps/activation_1', exist_ok=True)
-    os.makedirs(f'{model_path}/maps/activation_2', exist_ok=True)
-    os.makedirs(f'{model_path}/maps/activation_3', exist_ok=True)
+    os.makedirs(f'{model_path}/maps/activation{variant}_1', exist_ok=True)
+    os.makedirs(f'{model_path}/maps/activation{variant}_2', exist_ok=True)
+    os.makedirs(f'{model_path}/maps/activation{variant}_3', exist_ok=True)
 
     for i in range(test_images.shape[0]):
         image = gray2rgba(test_images[i])
@@ -46,13 +54,13 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
             f'{model_path}/maps/saliency/{i}_label_{pred_label}_true_{true_label}.png',
             image, test_saliency_maps[i])
         blend_image_with_mask(
-            f'{model_path}/maps/activation_1/{i}_label_{pred_label}_true_{true_label}.png',
+            f'{model_path}/maps/activation{variant}_1/{i}_label_{pred_label}_true_{true_label}.png',
             image, rfam_test_maps[1][i])
         blend_image_with_mask(
-            f'{model_path}/maps/activation_2/{i}_label_{pred_label}_true_{true_label}.png',
+            f'{model_path}/maps/activation{variant}_2/{i}_label_{pred_label}_true_{true_label}.png',
             image, rfam_test_maps[2][i])
         blend_image_with_mask(
-            f'{model_path}/maps/activation_3/{i}_label_{pred_label}_true_{true_label}.png',
+            f'{model_path}/maps/activation{variant}_3/{i}_label_{pred_label}_true_{true_label}.png',
             image, rfam_test_maps[3][i])
 
     def generate_activation_map_for_pertrubation(model, inputs, targets):
@@ -122,4 +130,4 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
     ])
 
     faithfulness_metrics_df = pd.DataFrame(columns=columns, data=faithfulness_metrics_data)
-    faithfulness_metrics_df.to_csv(f'{model_path}/faithfulness.csv', sep=';')
+    faithfulness_metrics_df.to_csv(f'{model_path}/faithfulness{variant}.csv', sep=';')

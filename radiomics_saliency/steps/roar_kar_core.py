@@ -23,6 +23,7 @@ import numpy as np
 import skimage.io as skio
 from skimage.color import gray2rgba
 
+from radiomics_saliency.engines import rfam_engine
 from radiomics_saliency.engines.selection import build_high_saliency_exclusion_masks
 from radiomics_saliency.training import base_seed_key, train_and_evaluate_model
 from radiomics_saliency.visualization import prepare_images_for_serialization
@@ -55,7 +56,14 @@ def output_dir(model_path, roar_sign, roar_percent, roar_invert, roar_map, activ
     """
     percent_label = f'{roar_percent:g}'.replace('.', '_')
     dir_prefix = 'keep' if roar_invert else 'retrained'
-    map_label = '' if roar_map == 'saliency' else f'rfam{activation_rank}_'
+    if roar_map == 'saliency':
+        map_label = ''
+    else:
+        # The RFAM variant (sliding/Vuong, backend, binning, ...) is part of the name, so
+        # runs of different variants on one model never share a directory. Legacy
+        # PyRadiomics RFAM runs have an empty variant and keep their names.
+        variant = rfam_engine.rfam_variant()
+        map_label = f'rfam{activation_rank}_' + (f'{variant}_' if variant else '')
     return f'{model_path}/{dir_prefix}_{map_label}{roar_sign}_p{percent_label}'
 
 

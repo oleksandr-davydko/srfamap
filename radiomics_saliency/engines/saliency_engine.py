@@ -14,7 +14,6 @@ that file into an engine layer.
 import os
 import sys
 import time
-from functools import reduce
 
 import numpy as np
 import quantus
@@ -27,7 +26,6 @@ from tqdm import tqdm
 from radiomics_saliency import config
 from radiomics_saliency.engines import voxel_features, vuong_rfam
 from radiomics_saliency.feature_extraction import (
-    get_feature_number,
     get_high_order_feature_number,
     get_mapping_method,
     get_method_features_list,
@@ -372,21 +370,14 @@ class SaliencyMapGenerator:
             n_steps=5)
         self._record_time('activation_ig_seconds', activation_ig_started_at)
         feature_indices = torch.argsort(feature_attr, descending=True).cpu().detach().numpy()[0][:top_features]
-        feature_name_map = reduce(lambda x, y: x + y,
-                                  [list(get_method_features_list(x[0]).values()) for x in self.feature_configs], [])
-        feature_method_map = reduce(lambda x, y: x + y,
-                                    [[x[0]] * get_high_order_feature_number(x[0]) for x in self.feature_configs], [])
-        feature_extraction_settings_map = reduce(lambda x, y: x + y,
-                                                 [[x[1]] * get_feature_number(x[0]) for x in self.feature_configs], [])
+        feature_table = global_feature_table(self.feature_configs)
         sitk_image = sitk.GetImageFromArray(image)
         sitk_mask = sitk.GetImageFromArray(mask)
         placeholder = []  # np.empty((top_features, image.shape[0], image.shape[1]))
         feature_names = []
         for c_index, f_index in enumerate(feature_indices):
             int_idx = int(f_index)
-            feature_name = feature_name_map[int_idx]
-            method = feature_method_map[int_idx]
-            feature_settings = feature_extraction_settings_map[int_idx]
+            method, feature_name, feature_settings = feature_table[int_idx]
             complex_name = f'original_{method}_{feature_name}'
             extractor_started_at = time.perf_counter()
             if config.activation_method == 'vuong':
@@ -508,6 +499,24 @@ def rounded_gaussian_noise(arr, indices, sigma, **kwargs):
     """
     noise = np.rint(np.random.normal(0.0, sigma, size=arr.shape))
     return np.where(arr > 0, np.clip(arr + noise, 1, 255), arr)
+
+
+def global_feature_table(feature_configs):
+    """(method, feature name, config settings) of every index of the classifier's global
+    feature vector: config k's high-order features, in layer order, after config k-1's.
+
+    The settings were once laid out with ``get_feature_number`` -- the texture MATRIX size
+    (65,536 for a GLCM) instead of the number of features -- so every index fell in the
+    first config's block and every RFAM was built with config 0's settings (GLCM angle 0,
+    distance 1): GLCM features of the distance-2/3 configs were mapped at distance 1 and
+    GLDM/NGTDM features got no alpha/delta at all (PyRadiomics then used its defaults,
+    distance 1 and alpha 0)."""
+    table = []
+    for method, settings in feature_configs:
+        names = get_method_features_list(method)
+        assert len(names) == get_high_order_feature_number(method)
+        table.extend((method, names[column], settings) for column in range(len(names)))
+    return table
 
 
 def median_activation(feature_map, image, threshold):
