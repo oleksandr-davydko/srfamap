@@ -95,3 +95,7 @@ class_weighting = 'none'
 # On liver the original loop picked its checkpoint by epoch ~15 (median; ~40% by epoch 10)
 # from a ~7-patient dev set, i.e. mostly a lucky dev score on a barely trained model.
 warmup_epochs = 0
+
+# Epoch inside the warm-up whose model is kept as a candidate checkpoint regardless of its
+# dev score; later epochs must beat it (0 = none). See ModelTrainer.train_model.
+snapshot_epoch = 0

@@ -144,3 +144,47 @@ def test_dropout_follows_config():
                                         dropout=0.2).state_dict())
     finally:
         config.mlp_dropout = saved
+
+
+@pytest.fixture
+def snapshot():
+    saved = config.snapshot_epoch
+    yield
+    config.snapshot_epoch = saved
+
+
+def test_snapshot_is_a_candidate_that_later_epochs_must_beat(tmp_path, criterion, warmup, snapshot):
+    config.selection_criterion = 'mcc'
+    config.warmup_epochs = 25
+    config.snapshot_epoch = 10
+    trainer = _trainer(tmp_path)
+    trainer.train_model()
+    saved = json.load(open(tmp_path / 'validation.json'))
+    # either the snapshot survived, or a post-warm-up epoch beat it; nothing in between
+    assert saved['epoch'] == 10 or saved['epoch'] > 25
+    assert saved['mcc'] == pytest.approx(trainer.best_metric)
+
+
+def test_snapshot_survives_when_nothing_later_beats_it(tmp_path, criterion, warmup, snapshot):
+    """A snapshot at a perfect dev score cannot be beaten, so it must be the final model."""
+    config.selection_criterion = 'mcc'
+    config.warmup_epochs = 25
+    config.snapshot_epoch = 10
+    trainer = _trainer(tmp_path)
+    original = trainer.eval_model_by_indices
+
+    def rigged(indices):
+        labels, metrics, report = original(indices)
+        if trainer.current_epoch == 10:
+            metrics = dict(metrics, mcc=1.0)
+        return labels, metrics, report
+    trainer.eval_model_by_indices = rigged
+    trainer.train_model()
+    assert json.load(open(tmp_path / 'validation.json'))['epoch'] == 10
+
+
+def test_snapshot_outside_warmup_is_rejected(tmp_path, criterion, warmup, snapshot):
+    config.warmup_epochs = 5
+    config.snapshot_epoch = 10
+    with pytest.raises(ValueError):
+        _trainer(tmp_path).train_model()

@@ -9,7 +9,8 @@
 # criterion (the seed depends on '<dataset>/<split>' and k only), so the criteria are
 # compared on identical initial weights and dropout sequences.
 #
-# Usage: CRITERION=loss [CLASS_WEIGHTS=balanced] [WARMUP=80] [DROPOUT=0.5] ATTEMPTS="1 2 3 4 5" \
+# Usage: CRITERION=loss [CLASS_WEIGHTS=balanced] [WARMUP=80] [DROPOUT=0.5] [SNAPSHOT=40] \
+#            ATTEMPTS="1 2 3 4 5" \
 #            base_seed_sweep.sh <split> [<split> ...]
 set -u
 
@@ -29,6 +30,9 @@ WARMUP="${WARMUP:-0}"
 # MLP dropout; anything but the default 0.2 is tagged _d<percent> (0.5 -> _d50).
 DROPOUT="${DROPOUT:-0.2}"
 [ "$DROPOUT" = 0.2 ] || TAG="${TAG}_d$(awk -v d="$DROPOUT" 'BEGIN{printf "%d", d*100+0.5}')"
+# Warm-up snapshot candidate epoch; non-zero is tagged _s<N>.
+SNAPSHOT="${SNAPSHOT:-0}"
+[ "$SNAPSHOT" = 0 ] || TAG="${TAG}_s${SNAPSHOT}"
 ATTEMPTS="${ATTEMPTS:-1 2 3 4 5}"
 PY="${PY:-$HOME/miniconda3/envs/aicl6env/bin/python}"
 DATA="${DATA:-$HOME/image_processing/datasets}"
@@ -64,6 +68,7 @@ for split in "$@"; do
             --hidden-size "$HIDDEN" --hidden-layers "$LAYERS" --batch-size "$BATCH" \
             --step train --train-attempt "$k" --select-on "$CRITERION" \
             --class-weights "$CLASS_WEIGHTS" --warmup-epochs "$WARMUP" --dropout "$DROPOUT" \
+            --snapshot-epoch "$SNAPSHOT" \
             $EXTRA_ARGS \
             >> "$RUNLOG" 2>&1; then
             echo "[seedsweep_${DATASET}_$split] $TAG a$k done"

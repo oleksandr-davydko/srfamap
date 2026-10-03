@@ -137,6 +137,25 @@ class ModelTrainer:
         # patience does not run, so neither an early lucky dev score nor a slow start
         # (MCC stuck at 0) can end training before the model has learned anything.
         warmup = int(config.warmup_epochs)
+        # Optional early candidate inside the warm-up: the model at config.snapshot_epoch
+        # is checkpointed whatever its dev score, and every later epoch must beat that
+        # score to replace it. Some liver splits generalise best early and overfit later,
+        # so this keeps an early model in the running without letting the noisy early
+        # epochs around it be selected.
+        snapshot = int(config.snapshot_epoch)
+        if snapshot and snapshot > warmup:
+            raise ValueError(f'snapshot_epoch ({snapshot}) must lie inside the warm-up '
+                             f'({warmup} epochs); after it every epoch is a candidate anyway.')
+
+        def checkpoint(metrics, value, why):
+            print(f'Epoch {self.current_epoch} {why}.')
+            torch.save(self.model.state_dict(), f'{self.storage_path}/weights.pth')
+            self.best_metric = value
+            metrics['epoch'] = self.current_epoch
+            self.model_metrics['dev'] = metrics
+            with open(f'{self.storage_path}/validation.json', 'w') as f:
+                f.write(json.dumps(metrics))
+
         while True:
             self.train_step(optimizer, criterion)
             print(f'Development set evaluation epoch {self.current_epoch}')
@@ -145,16 +164,12 @@ class ModelTrainer:
             epoch_matthews = val_metrics['mcc']
             print(f'mcc={epoch_matthews} loss={val_metrics["loss"]:.4f}')
             score = val_metrics['loss'] if by_loss else epoch_matthews
-            if self.current_epoch <= warmup:
+            if snapshot and self.current_epoch == snapshot:
+                checkpoint(val_metrics, score, f'is the warm-up snapshot (candidate checkpoint)')
+            elif self.current_epoch <= warmup:
                 print(f'Epoch {self.current_epoch}: warm-up ({warmup} epochs), not selectable.')
             elif (score < self.best_metric) if by_loss else (score > self.best_metric):
-                print(f'Epoch {self.current_epoch} has dev {"loss" if by_loss else "MCC"} improvement.')
-                torch.save(self.model.state_dict(), f'{self.storage_path}/weights.pth')
-                self.best_metric = score
-                val_metrics['epoch'] = self.current_epoch
-                self.model_metrics['dev'] = val_metrics
-                with open(f'{self.storage_path}/validation.json', 'w') as f:
-                    f.write(json.dumps(val_metrics))
+                checkpoint(val_metrics, score, f'has dev {"loss" if by_loss else "MCC"} improvement')
                 epochs_without_improvement = 0
             else:
                 epochs_without_improvement = epochs_without_improvement + 1
@@ -289,6 +304,7 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                        'selection_criterion': config.selection_criterion,
                        'class_weighting': config.class_weighting,
                        'warmup_epochs': int(config.warmup_epochs),
+                       'snapshot_epoch': int(config.snapshot_epoch),
                        'dropout': float(config.mlp_dropout)}, f)
         model_trainer.train_model()
     else:
