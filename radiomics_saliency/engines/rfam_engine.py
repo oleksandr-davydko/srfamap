@@ -26,6 +26,7 @@ import os
 import numpy as np
 from tqdm import tqdm
 
+from radiomics_saliency import config
 from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator
 
 # Highest feature rank an activation map may be built for. The metrics step wants the
@@ -41,8 +42,21 @@ def rank_file_path(model_path: str, split: str, rank: int) -> str:
     """The one place this naming formula is written. ``steps/rfam.py`` (which writes
     these files) and ``steps/roar_kar_core.py`` (which reads one, when ranking on
     activation maps) both call this instead of hand-building the string, so generator
-    and consumer can never drift apart."""
-    return f'{model_path}/maps/{split}_activation_rank{int(rank)}_raw.npy'
+    and consumer can never drift apart.
+
+    The name encodes how the map was made, so changing any RFAM setting never picks up a
+    cache built another way. PyRadiomics' raw maps at the settings every existing archive
+    used (binWidth 5, kernel radius 3) keep their original name, so those archives stay
+    readable."""
+    if config.activation_method == 'vuong':
+        return f'{model_path}/maps/{split}_activation_rank{int(rank)}_vuong_p{config.vuong_patch_size}_binary.npy'
+    if config.activation_method != 'sliding':
+        raise ValueError(f'unknown activation_method {config.activation_method!r}')
+    backend = 'pyrad' if config.activation_backend == 'pyradiomics' else 'rs'
+    legacy = (backend == 'pyrad' and config.activation_bin_width == 5 and config.activation_kernel_radius == 3)
+    tag = '' if legacy else f'_{backend}_bw{config.activation_bin_width:g}_r{config.activation_kernel_radius}'
+    kind = 'binary' if config.activation_median_threshold else 'raw'
+    return f'{model_path}/maps/{split}_activation_rank{int(rank)}{tag}_{kind}.npy'
 
 
 def generate_and_cache_activation_ranks(images, image_features, predicted_labels, medians,

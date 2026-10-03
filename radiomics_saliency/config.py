@@ -54,11 +54,66 @@ train_batch_size = 60
 # pixels on the same image), and revives the seven features -- glcm MCC, ClusterShade,
 # ClusterProminence, DifferenceVariance and ngtdm Strength, Busyness, Complexity -- that
 # produce no voxel map at all at the coarser binning.
-activation_bin_width = 5
+#
+# binWidth 1 (the current value) is the classifier's own discretisation: with the
+# radiomics_rs backend's zero-anchored bins a level is intensity + 1, exactly what the
+# texture layers -- and so SRFAMap -- see, which is also Vuong et al.'s requirement that
+# local and global features share one discretisation. Its cost, measured on the sample
+# images with the 7x7 kernel: a kernel then holds up to ~45 distinct levels in 49 pixels,
+# so GLCM MCC crowds towards 1 (kermany MCC at distance 3: median 1.0, 470 distinct
+# values) and the GLDM/GLSZM entropies near their log2(49) ceiling; Contrast,
+# Correlation, Imc1, Busyness and Complexity stay fully graded. The 'pyradiomics' backend
+# anchors bins at the ROI minimum, so its binWidth-1 levels are shifted, and at ~230 levels
+# its dense GLCMs take ~20 s per 64px map and gigabytes of memory per 256px map.
+activation_bin_width = 1
 # kernelRadius 1 returns a map narrower than the image (256x254 observed), which then goes
 # through the bounding-box padding branch and lands misaligned with the source pixels. 3
 # returns a full-size map.
 activation_kernel_radius = 3
+# Which implementation builds the sliding-window RFAM maps. 'radiomics_rs' (default;
+# engines/voxel_features.py) builds the per-voxel kernel matrices in Rust and evaluates
+# the feature in batched torch, ~100x faster than 'pyradiomics', the extractor every
+# result tree up to 2026-10-03 used. The two are not interchangeable: 'radiomics_rs' maps
+# GLCM and GLRLM features in the classifier's own single direction (the config's
+# angle/distance; horizontal runs), where PyRadiomics averaged over every direction, it
+# bins grey levels from 0 (binWidth 1 = the classifier's levels) where PyRadiomics bins
+# from the ROI minimum, and it does not reproduce PyRadiomics zeroing whole MCC maps on an
+# empty GLCM angle. At binWidth 1 'pyradiomics' is impractical anyway (dense ~230-level
+# GLCMs: ~20 s per 64px map, gigabytes per 256px map). Cache names keep the two apart
+# (rfam_engine.rank_file_path).
+activation_backend = 'radiomics_rs'
+# Where the 'radiomics_rs' backend runs GLCM MCC's eigen-solves: 'cpu' (LAPACK) or None
+# for the feature device. CPU is the default because the batched float64 GPU solver is
+# ~20x slower on these small matrices and fails to converge on some kernels PyRadiomics
+# handles. RFAM maps are forward-only; the classifier's differentiable MCC
+# (GlcmFeatures, used by SRFAMap) does not go through this.
+activation_mcc_eigen_device = 'cpu'
+# Binarise every RFAM as Vuong et al. define their activation maps (Front. Oncol. 2020):
+# a pixel is activated (1) when its local feature value exceeds the training cohort's
+# median of the global feature, else 0. Off by default: the maps then carry the graded
+# local feature value, which ROAR/KAR rank on. Caveat when on: the classifier's global
+# features use 256 raw grey levels over the whole image, the maps activation_bin_width
+# levels in a kernel, so for most features every pixel falls on the same side of the
+# median (measured on a liver frame: 9 of 11 features had 0-1.6% or 100% of the ROI
+# activated) -- Vuong et al. require one discretisation for local and global features.
+# Thresholded maps are cached under their own name (rfam_engine.rank_file_path).
+activation_median_threshold = False
+
+# How RFAM local features are taken. 'sliding' (default): a value for every ROI pixel from
+# the kernel around it (activation_kernel_radius), the backend set by activation_backend.
+# 'vuong': Vuong et al.'s method (Front. Oncol. 2020, doi:10.3389/fonc.2020.578895;
+# engines/vuong_rfam.py) as a baseline to compare against -- non-overlapping patches of
+# vuong_patch_size placed to cover the ROI with the fewest patches, patches with fewer
+# than vuong_min_roi_fraction ROI pixels dropped, each patch's feature computed by the
+# classifier's own matrix code and texture layer (so local and global features share
+# discretisation and definition), and the map always binarised at the training median
+# (activation_median_threshold and activation_backend/bin width/kernel do not apply).
+activation_method = 'sliding'
+# Vuong et al. used 3x3x3 at texture distance 1 and advise larger patches for larger
+# distances; the configs here reach GLCM distance 3 and GLDM delta 5.
+vuong_patch_size = 7
+# A third of the patch: Vuong et al. dropped patches with fewer than 9 of 27 ROI voxels.
+vuong_min_roi_fraction = 1 / 3
 
 # Standard deviation, in 8-bit grey levels, of the Gaussian input perturbation used by the
 # Relative Input Stability metric. quantus' default -- uniform noise in [0.02, 0.2] --

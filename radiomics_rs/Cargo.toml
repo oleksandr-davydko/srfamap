@@ -18,4 +18,5 @@ log = "0.4.21"
 pyo3-log = "0.10.0"
 serde = "1.0.203"
 ndarray-npy = "0.8.1"
+rayon = "1.10"
 

@@ -25,6 +25,7 @@ from radiomics.featureextractor import RadiomicsFeatureExtractor
 from tqdm import tqdm
 
 from radiomics_saliency import config
+from radiomics_saliency.engines import voxel_features, vuong_rfam
 from radiomics_saliency.feature_extraction import (
     get_feature_number,
     get_high_order_feature_number,
@@ -46,6 +47,11 @@ class SaliencyMapGenerator:
         self.radiomics_features_extractor = RadiomicsFeatureExtractor()
         self.wrapped_model = explanation_wrapper
         self.feature_configs = feature_configs
+        # Training mean/std of the global features: the median activation threshold
+        # (config.activation_median_threshold) un-standardises the training medians with
+        # them.
+        self.feature_mean = mean
+        self.feature_std = std
         self.wrapped_mlp = RadiomicsMLPExplanationWrapper(model, feature_configs, mean, std).to(device)
         self.integrated_gradients = IntegratedGradients(self.wrapped_mlp)
         self.class_model_integrated_gradients = IntegratedGradients(self.model)
@@ -383,16 +389,41 @@ class SaliencyMapGenerator:
             feature_settings = feature_extraction_settings_map[int_idx]
             complex_name = f'original_{method}_{feature_name}'
             extractor_started_at = time.perf_counter()
-            extractor = self._build_activation_extractor(method, feature_name, feature_settings)
-            features = extractor.execute(sitk_image, sitk_mask, voxelBased=True)
+            if config.activation_method == 'vuong':
+                placeholder.append(median_activation(
+                    vuong_rfam.patch_feature_map(image, method, feature_name, feature_settings,
+                                                 config.vuong_patch_size, config.vuong_min_roi_fraction,
+                                                 device=self.device),
+                    image, self._raw_training_median(medians, int_idx)))
+            elif config.activation_backend == 'radiomics_rs':
+                placeholder.append(voxel_features.feature_map(
+                    image, method, feature_name, feature_settings, config.activation_bin_width,
+                    config.activation_kernel_radius, device=self.device,
+                    mcc_eigen_device=config.activation_mcc_eigen_device))
+            else:
+                extractor = self._build_activation_extractor(method, feature_name, feature_settings)
+                features = extractor.execute(sitk_image, sitk_mask, voxelBased=True)
+                feature_map = sitk.GetArrayFromImage(features[complex_name])
+                placeholder.append(
+                    _place_feature_map(feature_map, features[complex_name], image))
             self._record_time('activation_extractor_seconds', extractor_started_at)
-            feature_map = sitk.GetArrayFromImage(features[complex_name])
-            placeholder.append(
-                _place_feature_map(feature_map, features[complex_name], image))
+            if config.activation_median_threshold and config.activation_method != 'vuong':
+                placeholder[-1] = median_activation(
+                    placeholder[-1], image, self._raw_training_median(medians, int_idx))
             feature_names.append(f'{method} {feature_name}')
         if self.profile_enabled:
             self.profile_stats['activation_images_processed'] += 1
         return placeholder, feature_names
+
+    def _raw_training_median(self, medians, feature_index):
+        """The training-cohort median of global feature ``feature_index`` in feature units.
+        ``medians`` are medians of the standardised features ((x - mean) / std, std
+        floored as in training), and the median commutes with that monotone map."""
+        index = int(feature_index)
+        median = float(torch.as_tensor(medians).reshape(-1)[index])
+        mean = float(torch.as_tensor(self.feature_mean).reshape(-1)[index])
+        std = float(torch.as_tensor(self.feature_std).reshape(-1)[index])
+        return median * std + mean
 
     def compute_map_metrics(self, images: np.ndarray, maps: np.ndarray, labels: np.ndarray, explain_func):
         metrics = {
@@ -477,6 +508,23 @@ def rounded_gaussian_noise(arr, indices, sigma, **kwargs):
     """
     noise = np.rint(np.random.normal(0.0, sigma, size=arr.shape))
     return np.where(arr > 0, np.clip(arr + noise, 1, 255), arr)
+
+
+def median_activation(feature_map, image, threshold):
+    """Vuong et al.'s binary activation (Front. Oncol. 2020, doi:10.3389/fonc.2020.578895):
+    a ROI pixel is activated (1) when its local feature value is larger than the training
+    cohort's median of the global feature, otherwise 0; undefined (NaN) values and pixels
+    outside the ROI are 0.
+
+    The comparison is only meaningful when the local and global values are on one scale.
+    Here they often are not: the classifier's global features use 256 raw grey levels over
+    the whole image, the maps binWidth-discretised levels in a small kernel, so level- and
+    size-dependent features (JointAverage, Contrast, entropies, Coarseness, ...) fall
+    entirely on one side of the threshold and the map comes out constant.
+    """
+    roi = image > 0
+    activated = np.nan_to_num(feature_map, nan=-np.inf) > threshold
+    return (activated & roi).astype('float32')
 
 
 def _place_feature_map(feature_map, feature_image, image):

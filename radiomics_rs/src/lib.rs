@@ -4,10 +4,11 @@ extern crate pyo3;
 
 mod explanations;
 pub mod texture_matrices;
+pub mod voxel_kernels;
 mod tests;
 
 use itertools::Itertools;
-use numpy::{IntoPyArray, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray2, PyReadonlyArrayDyn};
 use numpy::ndarray::ArrayD;
 use numpy::ndarray::Dimension;
 use numpy::ndarray::prelude::*;
@@ -224,6 +225,108 @@ fn ngtdm_saliency_map<'py>(
     Ok(z.into_dyn().into_pyarray_bound(py))
 }
 
+fn parse_regions(boxes: &PyReadonlyArray2<'_, i64>, image_shape: &[usize]) -> PyResult<Vec<voxel_kernels::Region>> {
+    let view = boxes.as_array();
+    if view.ncols() != 4 {
+        return Err(PyValueError::new_err("boxes must have shape (V, 4): inclusive (r0, r1, c0, c1)"));
+    }
+    view.outer_iter().map(|row| {
+        let (r0, r1, c0, c1) = (row[0], row[1], row[2], row[3]);
+        if r0 < 0 || c0 < 0 || r0 > r1 || c0 > c1 || r1 as usize >= image_shape[0] || c1 as usize >= image_shape[1] {
+            return Err(PyValueError::new_err(format!("box ({r0}, {r1}, {c0}, {c1}) is empty or leaves the image")));
+        }
+        Ok((r0 as isize, r1 as isize, c0 as isize, c1 as isize))
+    }).collect()
+}
+
+fn check_levels(image: &numpy::ndarray::ArrayView2<u16>, ng: usize) -> PyResult<()> {
+    if image.iter().any(|&g| g as usize > ng) {
+        return Err(PyValueError::new_err(format!("image holds a grey level above ng={ng}")));
+    }
+    Ok(())
+}
+
+fn parse_neighbourhood(name: &str) -> PyResult<voxel_kernels::Neighbourhood> {
+    match name {
+        "ring" => Ok(voxel_kernels::Neighbourhood::Ring),
+        "window" => Ok(voxel_kernels::Neighbourhood::Window),
+        _ => Err(PyValueError::new_err(format!("neighbourhood must be 'ring' or 'window', not {name:?}"))),
+    }
+}
+
+/// Texture matrices of many boxes for RFAM local features; see `voxel_kernels`. `image` is
+/// the discretised image (levels 1..=Ng in the ROI, 0 outside it); `boxes` is (V, 4) of
+/// inclusive (r0, r1, c0, c1).
+#[pyfunction]
+#[pyo3(signature = (image, boxes))]
+fn region_level_counts<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u16>, boxes: PyReadonlyArray2<'py, i64>)
+                            -> PyResult<Bound<'py, PyArray1<u32>>> {
+    let x = image.as_array();
+    let regions = parse_regions(&boxes, x.shape())?;
+    let z = py.allow_threads(|| voxel_kernels::region_level_counts(x, &regions));
+    Ok(z.into_pyarray_bound(py))
+}
+
+/// Compact symmetric GLCMs for one offset: returns (matrices (V, K, K), levels (V, K)).
+#[pyfunction]
+#[pyo3(signature = (image, boxes, angle, distance))]
+fn region_glcm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u16>, boxes: PyReadonlyArray2<'py, i64>,
+                    angle: u16, distance: usize) -> PyResult<(Bound<'py, PyArray3<f32>>, Bound<'py, PyArray2<u16>>)> {
+    if ![0, 45, 90, 135].contains(&angle) || distance < 1 {
+        return Err(PyValueError::new_err(format!("unsupported GLCM offset: angle {angle}, distance {distance}")));
+    }
+    let x = image.as_array();
+    let regions = parse_regions(&boxes, x.shape())?;
+    let (z, levels) = py.allow_threads(|| voxel_kernels::region_glcm(x, &regions, angle, distance));
+    Ok((z.into_pyarray_bound(py), levels.into_pyarray_bound(py)))
+}
+
+#[pyfunction]
+#[pyo3(signature = (image, boxes, ng))]
+fn region_glrlm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u16>, boxes: PyReadonlyArray2<'py, i64>,
+                     ng: usize) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let x = image.as_array();
+    let regions = parse_regions(&boxes, x.shape())?;
+    check_levels(&x, ng)?;
+    let z = py.allow_threads(|| voxel_kernels::region_glrlm(x, &regions, ng));
+    Ok(z.into_pyarray_bound(py))
+}
+
+#[pyfunction]
+#[pyo3(signature = (image, boxes, ng, max_size=0))]
+fn region_glszm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u16>, boxes: PyReadonlyArray2<'py, i64>,
+                     ng: usize, max_size: usize) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let x = image.as_array();
+    let regions = parse_regions(&boxes, x.shape())?;
+    check_levels(&x, ng)?;
+    let z = py.allow_threads(|| voxel_kernels::region_glszm(x, &regions, ng, max_size));
+    Ok(z.into_pyarray_bound(py))
+}
+
+#[pyfunction]
+#[pyo3(signature = (image, boxes, ng, alpha, delta, neighbourhood))]
+fn region_gldm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u16>, boxes: PyReadonlyArray2<'py, i64>,
+                    ng: usize, alpha: u16, delta: usize, neighbourhood: &str) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let x = image.as_array();
+    let regions = parse_regions(&boxes, x.shape())?;
+    check_levels(&x, ng)?;
+    let hood = parse_neighbourhood(neighbourhood)?;
+    let z = py.allow_threads(|| voxel_kernels::region_gldm(x, &regions, ng, alpha, delta, hood));
+    Ok(z.into_pyarray_bound(py))
+}
+
+#[pyfunction]
+#[pyo3(signature = (image, boxes, ng, delta, neighbourhood))]
+fn region_ngtdm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u16>, boxes: PyReadonlyArray2<'py, i64>,
+                     ng: usize, delta: usize, neighbourhood: &str) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let x = image.as_array();
+    let regions = parse_regions(&boxes, x.shape())?;
+    check_levels(&x, ng)?;
+    let hood = parse_neighbourhood(neighbourhood)?;
+    let z = py.allow_threads(|| voxel_kernels::region_ngtdm(x, &regions, ng, delta, hood));
+    Ok(z.into_pyarray_bound(py))
+}
+
 #[pymodule]
 #[pyo3(name="radiomics_rs")]
 fn radiomics_rs<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
@@ -238,5 +341,11 @@ fn radiomics_rs<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(glszm_saliency_map))?;
     m.add_wrapped(wrap_pyfunction!(gldm_saliency_map))?;
     m.add_wrapped(wrap_pyfunction!(ngtdm_saliency_map))?;
+    m.add_wrapped(wrap_pyfunction!(region_level_counts))?;
+    m.add_wrapped(wrap_pyfunction!(region_glcm))?;
+    m.add_wrapped(wrap_pyfunction!(region_glrlm))?;
+    m.add_wrapped(wrap_pyfunction!(region_glszm))?;
+    m.add_wrapped(wrap_pyfunction!(region_gldm))?;
+    m.add_wrapped(wrap_pyfunction!(region_ngtdm))?;
     Ok(())
 }
