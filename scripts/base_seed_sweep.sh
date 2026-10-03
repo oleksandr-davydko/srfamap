@@ -9,7 +9,8 @@
 # criterion (the seed depends on '<dataset>/<split>' and k only), so the criteria are
 # compared on identical initial weights and dropout sequences.
 #
-# Usage: CRITERION=loss ATTEMPTS="1 2 3 4 5" base_seed_sweep.sh <split> [<split> ...]
+# Usage: CRITERION=loss [CLASS_WEIGHTS=balanced] ATTEMPTS="1 2 3 4 5" \
+#            base_seed_sweep.sh <split> [<split> ...]
 set -u
 
 REPO="${REPO:-$HOME/srfamap}"
@@ -18,6 +19,10 @@ DN="${DN:-liver_fatty}"
 SRC="${SRC:-$HOME/results_${DATASET}_v2}"
 OUT="${OUT:-$HOME/results_${DATASET}_v2_seedsweep}"
 CRITERION="${CRITERION:-loss}"
+# none | balanced; a weighted sweep is tagged <criterion>_bal so it never mixes with an
+# unweighted one.
+CLASS_WEIGHTS="${CLASS_WEIGHTS:-none}"
+TAG="$CRITERION"; [ "$CLASS_WEIGHTS" = none ] || TAG="${CRITERION}_bal"
 ATTEMPTS="${ATTEMPTS:-1 2 3 4 5}"
 PY="${PY:-$HOME/miniconda3/envs/aicl6env/bin/python}"
 DATA="${DATA:-$HOME/image_processing/datasets}"
@@ -39,21 +44,22 @@ for split in "$@"; do
     src="$SRC/$DATASET/$split"
     RUNLOG="$LOGDIR/seedsweep_${DATASET}_${split}_run.log"
     for k in $ATTEMPTS; do
-        root="$OUT/${CRITERION}_a$k/$DATASET"
+        root="$OUT/${TAG}_a$k/$DATASET"
         d="$root/$split"
         [ -f "$d/test.json" ] && continue
         mkdir -p "$d"
         for f in $CACHES; do ln -sfn "$src/$f" "$d/$f"; done
-        printf '\n===== %s | %s attempt %s =====\n' "$(date '+%F %T')" "$CRITERION" "$k" >> "$RUNLOG"
+        printf '\n===== %s | %s attempt %s =====\n' "$(date '+%F %T')" "$TAG" "$k" >> "$RUNLOG"
         # shellcheck disable=SC2086
         if "$PY" statistical_radiomics_saliency_maps.py -b "$split" -e $((split+1)) -d "$GPU" \
             -dt "$DATA" -dn "$DN" -r "$root" -m mlp \
             --hidden-size "$HIDDEN" --hidden-layers "$LAYERS" --batch-size "$BATCH" \
-            --step train --train-attempt "$k" --select-on "$CRITERION" $EXTRA_ARGS \
+            --step train --train-attempt "$k" --select-on "$CRITERION" \
+            --class-weights "$CLASS_WEIGHTS" $EXTRA_ARGS \
             >> "$RUNLOG" 2>&1; then
-            echo "[seedsweep_${DATASET}_$split] $CRITERION a$k done"
+            echo "[seedsweep_${DATASET}_$split] $TAG a$k done"
         else
-            echo "[seedsweep_${DATASET}_$split] $CRITERION a$k FAIL"
+            echo "[seedsweep_${DATASET}_$split] $TAG a$k FAIL"
         fi
     done
 done

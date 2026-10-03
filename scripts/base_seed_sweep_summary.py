@@ -35,7 +35,7 @@ for d in glob.glob(f'{OUT}/*_a*/{DATASET}/*/test.json'):
 
 crits = sorted(runs)
 splits = sorted({s for c in crits for s in runs[c]})
-print('split ' + ' | '.join(f'{c:^34}' for c in crits))
+print("split " + " | ".join(f"{c:^34}" for c in crits))
 for s in splits:
     cells = []
     for c in crits:
@@ -57,13 +57,17 @@ for c in crits:
     tests = [v[0] for r in runs[c].values() for v in r.values()]
     devm = [(v[1], v[0]) for r in runs[c].values() for v in r.values() if v[1] is not None]
     devl = [(v[2], v[0]) for r in runs[c].values() for v in r.values() if v[2] is not None]
-    print(f'{c:<6} runs={len(tests):<4} mean test MCC {st.mean(tests):.3f}  '
+    print(f'{c:<9} runs={len(tests):<4} mean test MCC {st.mean(tests):.3f}  '
+          f'MCC==0 {sum(abs(t) < 1e-9 for t in tests):<3} '
           f'within-split seed SD: mean {st.mean(sds):.3f} median {st.median(sds):.3f} '
           f'max {max(sds):.3f}  corr(dev MCC, test) {corr(*zip(*devm)):+.2f}  '
           + (f'corr(dev loss, test) {corr(*zip(*devl)):+.2f}' if devl else ''))
 
-if len(crits) == 2:
-    a, b = crits
+baseline = 'mcc' if 'mcc' in runs else crits[0]
+for b in crits:
+    if b == baseline:
+        continue
+    a = baseline
     diffs = [runs[b][s][k][0] - runs[a][s][k][0] for s in splits
              for k in set(runs[a].get(s, {})) & set(runs[b].get(s, {}))]
     if diffs:

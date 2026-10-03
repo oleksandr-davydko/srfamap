@@ -56,3 +56,39 @@ def test_loss_criterion_always_checkpoints(tmp_path, criterion):
     trainer = _trainer(tmp_path)
     trainer.train_model()
     assert trainer.best_metric < float('inf')
+
+
+@pytest.fixture
+def weighting():
+    saved = config.class_weighting
+    yield
+    config.class_weighting = saved
+
+
+def test_unweighted_by_default(tmp_path):
+    assert config.class_weighting == 'none'
+    assert _trainer(tmp_path).class_weights is None
+
+
+def test_balanced_weights_come_from_training_indices_only(tmp_path, weighting):
+    config.class_weighting = 'balanced'
+    trainer = _trainer(tmp_path)
+    counts = np.bincount(trainer.labels[trainer.train_indices], minlength=2)
+    expected = counts.sum() / (2 * counts)
+    np.testing.assert_allclose(trainer.class_weights.numpy(), expected, rtol=1e-6)
+    # each class then carries the same total weight in the training loss
+    totals = counts * trainer.class_weights.numpy()
+    assert totals[0] == pytest.approx(totals[1])
+
+
+def test_balanced_training_runs_and_weights_the_dev_loss(tmp_path, weighting, criterion):
+    config.class_weighting = 'balanced'
+    config.selection_criterion = 'loss'
+    trainer = _trainer(tmp_path)
+    trainer.train_model()
+    saved = json.load(open(tmp_path / 'validation.json'))
+    logits = trainer.model(trainer.data[trainer.val_indices])
+    weighted = torch.nn.functional.cross_entropy(
+        logits, torch.as_tensor(trainer.labels[trainer.val_indices]),
+        weight=trainer.class_weights).item()
+    assert saved['loss'] == pytest.approx(weighted, rel=1e-5)

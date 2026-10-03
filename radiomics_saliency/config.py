@@ -79,3 +79,9 @@ ris_noise_sigma = 10.0
 # epoch; dev loss is continuous in the predicted probabilities. Patience is counted on the
 # chosen statistic either way.
 selection_criterion = 'mcc'
+
+# Class weighting of the training loss: 'none' (the original, unweighted cross-entropy)
+# or 'balanced' (weights inversely proportional to each class's share of the training
+# indices). With 'balanced' the dev loss used by selection_criterion='loss' is weighted
+# the same way.
+class_weighting = 'none'

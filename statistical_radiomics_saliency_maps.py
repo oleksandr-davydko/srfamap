@@ -168,6 +168,11 @@ if __name__ == '__main__':
                              "(highest dev MCC, the default and original behaviour) or "
                              "'loss' (lowest dev cross-entropy). See "
                              "config.selection_criterion.")
+    parser.add_argument('--class-weights', choices=['none', 'balanced'], default='none',
+                        help="Class weighting of the training loss: 'none' (default, the "
+                             "original unweighted cross-entropy) or 'balanced' (inverse "
+                             "class frequency over the training indices). See "
+                             "config.class_weighting.")
     parser.add_argument('--roar-percent', type=float, default=30,
                         help='Share of the attributed pixels ROAR removes, in percent '
                              '(default: 30). Ranked over the non-zero attributions, so 30 '
@@ -211,6 +216,7 @@ if __name__ == '__main__':
     config.activation_kernel_radius = args.activation_kernel_radius
     config.ris_noise_sigma = args.ris_sigma
     config.selection_criterion = args.select_on
+    config.class_weighting = args.class_weights
     if args.pool_splits and args.official_splits:
         raise ValueError('--pool-splits and --official-splits are mutually exclusive: '
                          'pooling discards the shipped division that --official-splits '

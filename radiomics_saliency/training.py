@@ -40,6 +40,23 @@ class ModelTrainer:
         self.storage_path = storage_path
         self.model_metrics = {}
         self.batch_size = batch_size
+        self.class_weights = self._class_weights()
+
+    def _class_weights(self):
+        """Per-class loss weights for config.class_weighting, or None for an unweighted loss.
+
+        'balanced' weights class c by n_train / (n_classes * n_train_c), from the TRAINING
+        indices only (the dev and test labels never inform training). Every class then
+        contributes equally to the loss, so a model that leans toward the majority class --
+        38 fatty vs 17 normal patients on liver -- no longer wins on loss alone. A class
+        absent from the training indices gets weight 0 instead of a division by zero.
+        """
+        if config.class_weighting == 'none':
+            return None
+        n_classes = int(max(self.labels.max(), self.test_labels.max())) + 1
+        counts = np.bincount(self.labels[self.train_indices], minlength=n_classes).astype(float)
+        weights = np.where(counts > 0, counts.sum() / (n_classes * np.maximum(counts, 1)), 0.0)
+        return torch.as_tensor(weights, dtype=torch.float, device=self.device)
 
     def eval_model(self, eval_data, eval_labels):
         predicted_labels = []
@@ -52,11 +69,13 @@ class ModelTrainer:
                 all_logits.append(logits)
                 predicted_labels += torch.argmax(logits, dim=1).cpu().detach().numpy().tolist()
         eval_labels = np.asarray(eval_labels).reshape(-1)
-        # Mean cross-entropy -- the training loss, on held-out data. Labels are the class
-        # indices the model was trained on (same as train_step).
+        # Mean cross-entropy -- the training loss, class weights included, on held-out
+        # data, so selecting on dev loss judges the same objective training optimises.
+        # Labels are the class indices the model was trained on (same as train_step).
         loss = F.cross_entropy(
             torch.cat(all_logits, dim=0),
-            torch.as_tensor(eval_labels, dtype=torch.long, device=self.device)).item()
+            torch.as_tensor(eval_labels, dtype=torch.long, device=self.device),
+            weight=self.class_weights).item()
         mcc = matthews_corrcoef(predicted_labels, eval_labels)
         f1_scores = f1_score(predicted_labels, eval_labels, average=None)
         f1_avg = f1_score(predicted_labels, eval_labels, average='weighted')
@@ -105,7 +124,7 @@ class ModelTrainer:
                 progress.update(len(i))
 
     def train_model(self):
-        criterion = torch.nn.CrossEntropyLoss()
+        criterion = torch.nn.CrossEntropyLoss(weight=self.class_weights)
         optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-4)
         epochs_without_improvement = 0
         # 'mcc': higher is better, starting from 0 so a single-class model (MCC 0) never
@@ -260,7 +279,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
     if not skip_training:
         with open(f'{model_path}/seed.json', 'w') as f:
             json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'seed': seed,
-                       'selection_criterion': config.selection_criterion}, f)
+                       'selection_criterion': config.selection_criterion,
+                       'class_weighting': config.class_weighting}, f)
         model_trainer.train_model()
     else:
         model_trainer.model.load_state_dict(
