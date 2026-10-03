@@ -71,3 +71,11 @@ activation_kernel_radius = 3
 # is ~1.5 grey levels (wavelet MAD; p90 2.3), so sigma 10 is several times larger, and
 # more perturbations flip the prediction, which RIS records as NaN.
 ris_noise_sigma = 10.0
+
+# Which dev statistic picks the checkpoint during training: 'mcc' keeps the epoch with the
+# highest dev MCC (the original behaviour), 'loss' the epoch with the lowest dev
+# cross-entropy. Dev MCC moves only when a prediction flips, so on a small dev set (liver:
+# ~7 patients) it takes a handful of values, ties across many epochs and rewards a lucky
+# epoch; dev loss is continuous in the predicted probabilities. Patience is counted on the
+# chosen statistic either way.
+selection_criterion = 'mcc'

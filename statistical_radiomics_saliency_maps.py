@@ -163,6 +163,11 @@ if __name__ == '__main__':
                              'noise the Relative Input Stability metric perturbs inputs with '
                              '(default: 10, large enough to cross most RFAM bins; see '
                              'config.ris_noise_sigma). Only tissue pixels (>0) are perturbed.')
+    parser.add_argument('--select-on', choices=['mcc', 'loss'], default='mcc',
+                        help="Dev statistic that picks the training checkpoint: 'mcc' "
+                             "(highest dev MCC, the default and original behaviour) or "
+                             "'loss' (lowest dev cross-entropy). See "
+                             "config.selection_criterion.")
     parser.add_argument('--roar-percent', type=float, default=30,
                         help='Share of the attributed pixels ROAR removes, in percent '
                              '(default: 30). Ranked over the non-zero attributions, so 30 '
@@ -205,6 +210,7 @@ if __name__ == '__main__':
     config.activation_bin_width = args.activation_bin_width
     config.activation_kernel_radius = args.activation_kernel_radius
     config.ris_noise_sigma = args.ris_sigma
+    config.selection_criterion = args.select_on
     if args.pool_splits and args.official_splits:
         raise ValueError('--pool-splits and --official-splits are mutually exclusive: '
                          'pooling discards the shipped division that --official-splits '

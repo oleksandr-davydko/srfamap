@@ -43,13 +43,20 @@ class ModelTrainer:
 
     def eval_model(self, eval_data, eval_labels):
         predicted_labels = []
+        all_logits = []
         self.model.eval()
         with torch.no_grad():
             for example in tqdm(eval_data):
                 texture_matrices = example.reshape(1, -1).to(self.device)
-                logits = F.softmax(self.model.forward(texture_matrices), dim=1)
+                logits = self.model.forward(texture_matrices)
+                all_logits.append(logits)
                 predicted_labels += torch.argmax(logits, dim=1).cpu().detach().numpy().tolist()
         eval_labels = np.asarray(eval_labels).reshape(-1)
+        # Mean cross-entropy -- the training loss, on held-out data. Labels are the class
+        # indices the model was trained on (same as train_step).
+        loss = F.cross_entropy(
+            torch.cat(all_logits, dim=0),
+            torch.as_tensor(eval_labels, dtype=torch.long, device=self.device)).item()
         mcc = matthews_corrcoef(predicted_labels, eval_labels)
         f1_scores = f1_score(predicted_labels, eval_labels, average=None)
         f1_avg = f1_score(predicted_labels, eval_labels, average='weighted')
@@ -59,6 +66,7 @@ class ModelTrainer:
             "f1": {k: v for (k, v) in zip(range(1, len(f1_scores) + 1), f1_scores)},
             "f1_avg": f1_avg,
             "accuracy": epoch_accuracy,
+            "loss": loss,
         }
         return predicted_labels, metrics_dict, classification_report(predicted_labels, eval_labels)
 
@@ -100,17 +108,24 @@ class ModelTrainer:
         criterion = torch.nn.CrossEntropyLoss()
         optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-4)
         epochs_without_improvement = 0
+        # 'mcc': higher is better, starting from 0 so a single-class model (MCC 0) never
+        # counts as an improvement. 'loss': lower is better, so the first epoch always
+        # improves on +inf. See config.selection_criterion.
+        by_loss = config.selection_criterion == 'loss'
+        if by_loss:
+            self.best_metric = float('inf')
         while True:
             self.train_step(optimizer, criterion)
             print(f'Development set evaluation epoch {self.current_epoch}')
             _, val_metrics, val_report = self.eval_model_by_indices(self.val_indices)
             print(val_report)
             epoch_matthews = val_metrics['mcc']
-            print(f'{epoch_matthews}')
-            if epoch_matthews > self.best_metric:
-                print(f'Epoch {self.current_epoch} has MCC improvement.')
+            print(f'mcc={epoch_matthews} loss={val_metrics["loss"]:.4f}')
+            score = val_metrics['loss'] if by_loss else epoch_matthews
+            if (score < self.best_metric) if by_loss else (score > self.best_metric):
+                print(f'Epoch {self.current_epoch} has dev {"loss" if by_loss else "MCC"} improvement.')
                 torch.save(self.model.state_dict(), f'{self.storage_path}/weights.pth')
-                self.best_metric = epoch_matthews
+                self.best_metric = score
                 self.model_metrics['dev'] = val_metrics
                 with open(f'{self.storage_path}/validation.json', 'w') as f:
                     f.write(json.dumps(val_metrics))
@@ -244,7 +259,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
 
     if not skip_training:
         with open(f'{model_path}/seed.json', 'w') as f:
-            json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'seed': seed}, f)
+            json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'seed': seed,
+                       'selection_criterion': config.selection_criterion}, f)
         model_trainer.train_model()
     else:
         model_trainer.model.load_state_dict(
