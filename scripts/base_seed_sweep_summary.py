@@ -31,7 +31,8 @@ for d in glob.glob(f'{OUT}/*_a*/{DATASET}/*/test.json'):
     crit, attempt = parts[-4].rsplit('_a', 1)
     t, v = load(d), load(d.replace('test.json', 'validation.json'))
     runs.setdefault(crit, {}).setdefault(int(parts[-2]), {})[int(attempt)] = (
-        t['mcc'], v['mcc'] if v else None, v.get('loss') if v else None)
+        t['mcc'], v['mcc'] if v else None, v.get('loss') if v else None,
+        v.get('epoch') if v else None)
 
 crits = sorted(runs)
 splits = sorted({s for c in crits for s in runs[c]})
@@ -61,7 +62,9 @@ for c in crits:
           f'MCC==0 {sum(abs(t) < 1e-9 for t in tests):<3} '
           f'within-split seed SD: mean {st.mean(sds):.3f} median {st.median(sds):.3f} '
           f'max {max(sds):.3f}  corr(dev MCC, test) {corr(*zip(*devm)):+.2f}  '
-          + (f'corr(dev loss, test) {corr(*zip(*devl)):+.2f}' if devl else ''))
+          + (f'corr(dev loss, test) {corr(*zip(*devl)):+.2f}' if devl else '')
+          + (f'  selected epoch median {st.median(ep):.0f}' if (ep := [
+              v[3] for r in runs[c].values() for v in r.values() if v[3] is not None]) else ''))
 
 baseline = 'mcc' if 'mcc' in runs else crits[0]
 for b in crits:

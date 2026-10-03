@@ -133,6 +133,10 @@ class ModelTrainer:
         by_loss = config.selection_criterion == 'loss'
         if by_loss:
             self.best_metric = float('inf')
+        # The first config.warmup_epochs epochs always train: no checkpoint is taken and
+        # patience does not run, so neither an early lucky dev score nor a slow start
+        # (MCC stuck at 0) can end training before the model has learned anything.
+        warmup = int(config.warmup_epochs)
         while True:
             self.train_step(optimizer, criterion)
             print(f'Development set evaluation epoch {self.current_epoch}')
@@ -141,10 +145,13 @@ class ModelTrainer:
             epoch_matthews = val_metrics['mcc']
             print(f'mcc={epoch_matthews} loss={val_metrics["loss"]:.4f}')
             score = val_metrics['loss'] if by_loss else epoch_matthews
-            if (score < self.best_metric) if by_loss else (score > self.best_metric):
+            if self.current_epoch <= warmup:
+                print(f'Epoch {self.current_epoch}: warm-up ({warmup} epochs), not selectable.')
+            elif (score < self.best_metric) if by_loss else (score > self.best_metric):
                 print(f'Epoch {self.current_epoch} has dev {"loss" if by_loss else "MCC"} improvement.')
                 torch.save(self.model.state_dict(), f'{self.storage_path}/weights.pth')
                 self.best_metric = score
+                val_metrics['epoch'] = self.current_epoch
                 self.model_metrics['dev'] = val_metrics
                 with open(f'{self.storage_path}/validation.json', 'w') as f:
                     f.write(json.dumps(val_metrics))
@@ -280,7 +287,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
         with open(f'{model_path}/seed.json', 'w') as f:
             json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'seed': seed,
                        'selection_criterion': config.selection_criterion,
-                       'class_weighting': config.class_weighting}, f)
+                       'class_weighting': config.class_weighting,
+                       'warmup_epochs': int(config.warmup_epochs)}, f)
         model_trainer.train_model()
     else:
         model_trainer.model.load_state_dict(

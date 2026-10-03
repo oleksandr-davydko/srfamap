@@ -85,3 +85,8 @@ selection_criterion = 'mcc'
 # indices). With 'balanced' the dev loss used by selection_criterion='loss' is weighted
 # the same way.
 class_weighting = 'none'
+
+# Epochs trained before checkpoint selection and patience start (0 = original behaviour).
+# On liver the original loop picked its checkpoint by epoch ~15 (median; ~40% by epoch 10)
+# from a ~7-patient dev set, i.e. mostly a lucky dev score on a barely trained model.
+warmup_epochs = 0

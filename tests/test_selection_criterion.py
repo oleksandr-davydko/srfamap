@@ -92,3 +92,33 @@ def test_balanced_training_runs_and_weights_the_dev_loss(tmp_path, weighting, cr
         logits, torch.as_tensor(trainer.labels[trainer.val_indices]),
         weight=trainer.class_weights).item()
     assert saved['loss'] == pytest.approx(weighted, rel=1e-5)
+
+
+@pytest.fixture
+def warmup():
+    saved = config.warmup_epochs
+    yield
+    config.warmup_epochs = saved
+
+
+def test_no_warmup_by_default():
+    assert config.warmup_epochs == 0
+
+
+@pytest.mark.parametrize('name', ['mcc', 'loss'])
+def test_warmup_epochs_are_never_selected(tmp_path, criterion, warmup, name):
+    config.selection_criterion = name
+    config.warmup_epochs = 25
+    trainer = _trainer(tmp_path)
+    trainer.train_model()
+    saved = json.load(open(tmp_path / 'validation.json'))
+    assert saved['epoch'] > 25
+    # patience only starts after the warm-up, so training runs at least warm-up + patience
+    assert trainer.current_epoch >= 25 + trainer.patience_value
+
+
+def test_selected_epoch_is_recorded(tmp_path, criterion):
+    config.selection_criterion = 'loss'
+    trainer = _trainer(tmp_path)
+    trainer.train_model()
+    assert json.load(open(tmp_path / 'validation.json'))['epoch'] >= 1

@@ -9,7 +9,7 @@
 # criterion (the seed depends on '<dataset>/<split>' and k only), so the criteria are
 # compared on identical initial weights and dropout sequences.
 #
-# Usage: CRITERION=loss [CLASS_WEIGHTS=balanced] ATTEMPTS="1 2 3 4 5" \
+# Usage: CRITERION=loss [CLASS_WEIGHTS=balanced] [WARMUP=80] ATTEMPTS="1 2 3 4 5" \
 #            base_seed_sweep.sh <split> [<split> ...]
 set -u
 
@@ -23,6 +23,9 @@ CRITERION="${CRITERION:-loss}"
 # unweighted one.
 CLASS_WEIGHTS="${CLASS_WEIGHTS:-none}"
 TAG="$CRITERION"; [ "$CLASS_WEIGHTS" = none ] || TAG="${CRITERION}_bal"
+# Epochs before selection/patience start; a non-zero warm-up is tagged _w<N>.
+WARMUP="${WARMUP:-0}"
+[ "$WARMUP" = 0 ] || TAG="${TAG}_w${WARMUP}"
 ATTEMPTS="${ATTEMPTS:-1 2 3 4 5}"
 PY="${PY:-$HOME/miniconda3/envs/aicl6env/bin/python}"
 DATA="${DATA:-$HOME/image_processing/datasets}"
@@ -42,7 +45,9 @@ cd "$REPO" || exit 1
 
 for split in "$@"; do
     src="$SRC/$DATASET/$split"
-    RUNLOG="$LOGDIR/seedsweep_${DATASET}_${split}_run.log"
+    # One log per variant: sweeps of different variants run concurrently on the same
+    # splits, and a shared log interleaves their lines beyond parsing.
+    RUNLOG="$LOGDIR/seedsweep_${DATASET}_${TAG}_${split}_run.log"
     for k in $ATTEMPTS; do
         root="$OUT/${TAG}_a$k/$DATASET"
         d="$root/$split"
@@ -55,7 +60,7 @@ for split in "$@"; do
             -dt "$DATA" -dn "$DN" -r "$root" -m mlp \
             --hidden-size "$HIDDEN" --hidden-layers "$LAYERS" --batch-size "$BATCH" \
             --step train --train-attempt "$k" --select-on "$CRITERION" \
-            --class-weights "$CLASS_WEIGHTS" $EXTRA_ARGS \
+            --class-weights "$CLASS_WEIGHTS" --warmup-epochs "$WARMUP" $EXTRA_ARGS \
             >> "$RUNLOG" 2>&1; then
             echo "[seedsweep_${DATASET}_$split] $TAG a$k done"
         else
