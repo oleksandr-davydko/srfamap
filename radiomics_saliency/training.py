@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+from pathlib import PurePath
 
 import numpy as np
 import torch
@@ -137,6 +139,27 @@ class ModelTrainer:
         print(test_report)
 
 
+def base_seed_key(model_path) -> str:
+    """'<dataset>/<split>' for a base model directory (``<OUT>/<dataset>/<split>``).
+
+    Built from the two trailing path components rather than the full path, so the same
+    training gets the same seed wherever the results tree lives."""
+    return '/'.join(PurePath(os.path.normpath(model_path)).parts[-2:])
+
+
+def training_seed(seed_key: str, attempt: int = 0) -> int:
+    """Unique, reproducible torch seed for one training run.
+
+    ``seed_key`` names the run -- '<dataset>/<split>' for a base model,
+    '<dataset>/<split>/<condition dir>' for a ROAR/KAR retrain -- and ``attempt`` numbers
+    deliberate re-runs of it. Hashing (not e.g. split*1000 + k) keeps every key/attempt
+    pair on its own seed without a registry of offsets, and gives the same seed on every
+    machine and Python version (unlike the salted built-in hash()).
+    """
+    digest = hashlib.sha256(f'{seed_key}#attempt{int(attempt)}'.encode()).digest()
+    return int.from_bytes(digest[:4], 'little') & 0x7FFFFFFF
+
+
 def _check_feature_version(model_path, skip_training):
     """Refuse cached features or weights produced by older texture-feature definitions.
 
@@ -163,9 +186,15 @@ def _check_feature_version(model_path, skip_training):
 def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_images,
                               test_labels, extraction_parameters, device, model_path,
                               feature_count, unique_labels, skip_training,
-                              model_type_name, masks=None, test_masks=None):
+                              model_type_name, masks=None, test_masks=None,
+                              seed_key=None, attempt=0):
     """
     Train a model on the given images and return the model, trainer, features, and statistics.
+
+    With ``seed_key`` set, torch's global generator is seeded with
+    ``training_seed(seed_key, attempt)`` immediately before the model is built, which fixes
+    the initial weights and the dropout mask sequence of this run (batches are already
+    deterministic). The seed is recorded in ``seed.json`` next to the weights.
     """
     _check_feature_version(model_path, skip_training)
     # Generate or load features
@@ -204,6 +233,9 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                 json.dump({'feature_version': FEATURE_VERSION}, f)
     feature_count = features.shape[1]
     # Create and train model
+    seed = None if seed_key is None else training_seed(seed_key, attempt)
+    if seed is not None:
+        torch.manual_seed(seed)
     model = get_model(model_type_name, device, feature_count, len(unique_labels))
     model.to(device).to(torch.float)
     model_trainer = ModelTrainer(model, device, features, labels, indices_train, indices_dev,
@@ -211,6 +243,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                                  config.train_batch_size)
 
     if not skip_training:
+        with open(f'{model_path}/seed.json', 'w') as f:
+            json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'seed': seed}, f)
         model_trainer.train_model()
     else:
         model_trainer.model.load_state_dict(

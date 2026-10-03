@@ -74,6 +74,9 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
         raise ValueError(
             f'activation_rank must be in 1..{MAX_ACTIVATION_RANK}; got {activation_rank}.')
     random_seed = int(kwargs.pop('random_seed', 0))
+    # Re-run number of whatever this invocation trains (the base model, or in ROAR-only
+    # mode the one retrain); part of that training's seed, see training.training_seed.
+    train_attempt = int(kwargs.pop('train_attempt', 0))
     run_metrics = kwargs.pop('run_metrics', True)
     # ROAR-only mode: re-run just the remove-and-retrain step on top of an existing run.
     # The base model is loaded from its cached weights and the ranking maps from their
@@ -104,7 +107,7 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
         indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
         device=device, model_path=model_path, extraction_parameters=extraction_parameters,
         unique_labels=unique_labels, skip_training=skip_base_training,
-        model_type_name=kwargs['model_type_name'])
+        model_type_name=kwargs['model_type_name'], train_attempt=train_attempt)
     feature_count = model_features.shape[1]
 
     if not (run_saliency or run_roar or run_metrics):
@@ -175,7 +178,7 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
             roar_sign=roar_sign, roar_percent=roar_percent, roar_invert=roar_invert,
             roar_map=roar_map, activation_rank=activation_rank, random_seed=random_seed,
             skip_training=kwargs['skip_training'], model_type_name=kwargs['model_type_name'],
-            roar_only=roar_only)
+            roar_only=roar_only, train_attempt=train_attempt)
 
     if not run_metrics:
         print('Skipping activation map, visualization, and metrics steps.')
@@ -215,7 +218,8 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
             indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
             device=device, model_path=model_path, extraction_parameters=extraction_parameters,
             unique_labels=unique_labels, skip_training=bool(kwargs.get('skip_training', False)),
-            model_type_name=kwargs['model_type_name'])
+            model_type_name=kwargs['model_type_name'],
+            train_attempt=int(kwargs.get('train_attempt', 0)))
 
     model, model_trainer, model_features, test_features, m, s = router.dispatch(
         'train', images=images, labels=labels, indices_train=indices_train,
@@ -300,6 +304,7 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
             roar_sign=kwargs.get('roar_sign', 'postop'), roar_percent=float(kwargs.get('roar_percent', 30)),
             roar_map=roar_map, activation_rank=activation_rank,
             random_seed=int(kwargs.get('random_seed', 0)), skip_training=True,
-            model_type_name=kwargs['model_type_name'], roar_only=True)
+            model_type_name=kwargs['model_type_name'], roar_only=True,
+            train_attempt=int(kwargs.get('train_attempt', 0)))
 
     raise ValueError(f"Unhandled step '{step_name}' in run_single_step.")

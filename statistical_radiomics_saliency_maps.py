@@ -181,6 +181,12 @@ if __name__ == '__main__':
                              'visualization/faithfulness '
                              'metrics are skipped. Implies --skip-saliency-generation and '
                              '--skip-metrics. Useful for evaluating another --roar-sign.')
+    parser.add_argument('--train-attempt', type=int, default=0,
+                        help='Re-run number of the training this invocation performs (the '
+                             'base model, or with --roar-only the retrain). Every training '
+                             'is seeded from <dataset>/<split>[/<condition>] and this number, '
+                             'so a re-run with a new attempt draws a new, still reproducible, '
+                             'initialisation; 0 is the first run.')
     parser.add_argument('--skip-metrics', action='store_true',
                         help='Skip activation map generation, visualization, and faithfulness '
                              'metric computation.')
@@ -316,6 +322,7 @@ if __name__ == '__main__':
             roar_percent=args.roar_percent,
             roar_invert=args.roar_invert,
             random_seed=iteration,
+            train_attempt=args.train_attempt,
             roar_only=args.roar_only,
             run_metrics=not args.skip_metrics)
 
