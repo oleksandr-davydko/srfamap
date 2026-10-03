@@ -2,6 +2,7 @@
 '<dataset>/<split>', ROAR/KAR retrains by '<dataset>/<split>/<condition dir>', and a
 deliberate re-run by its attempt number."""
 import itertools
+import os
 
 import torch
 
@@ -30,7 +31,9 @@ def _all_keys(dataset='liver', splits=range(20)):
 
 def test_base_key_ignores_where_the_tree_lives():
     assert base_seed_key('/home/a/results_liver_v2/liver/3') == 'liver/3'
-    assert base_seed_key('C:\\r\\liver\\3\\') == 'liver/3'
+    assert base_seed_key('/home/b/elsewhere/liver/3/') == 'liver/3'
+    if os.sep == '\\':                      # native separators only
+        assert base_seed_key('C:\\r\\liver\\3\\') == 'liver/3'
 
 
 def test_seed_is_reproducible_and_in_torch_range():
