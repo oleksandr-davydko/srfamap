@@ -83,7 +83,8 @@ def test_packed_ig_with_power_1_matches_captum_gausslegendre():
     x, b = torch.randn(4, 6), torch.randn(4, 6)
     ours = PackedIntegratedGradients(net, power=1).attribute(x, baselines=b, target=2, n_steps=16)
     captum = IntegratedGradients(net).attribute(x, baselines=b, target=2, n_steps=16, method='gausslegendre')
-    assert torch.allclose(ours, captum, atol=1e-5)
+    # Some captum versions return float64 attributions for float32 inputs.
+    assert torch.allclose(ours, captum.to(ours.dtype), atol=1e-5)
 
 
 def test_packed_ig_is_complete_on_a_steep_start():
