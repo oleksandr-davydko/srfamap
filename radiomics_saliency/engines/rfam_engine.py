@@ -112,7 +112,7 @@ def rank_file_path(model_path: str, split: str, rank: int) -> str:
 def generate_and_cache_activation_ranks(images, image_features, predicted_labels, medians,
                                         saliency_map_generator: SaliencyMapGenerator,
                                         model_path, split, ranks, ids=None,
-                                        description="Activation maps"):
+                                        description="Activation maps", fill_missing_ranks=True):
     """Ensure every rank in ``ranks`` has an up-to-date cache file for this split, and
     return all of them.
 
@@ -120,6 +120,13 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
         ranks: iterable of ints in 1..MAX_ACTIVATION_RANK.
         ids: optional per-image identifiers for the companion feature-name CSV
             (``maps/{split}_activation_top_features.csv``); defaults to 0..N-1.
+        fill_missing_ranks: when anything has to be generated, also generate and cache
+            every other rank up to MAX_ACTIVATION_RANK that has no cache yet. Building
+            rank r already computes ranks 1..r (see below), so filling them all costs one
+            pass at the top rank, instead of one pass per rank when the ROAR/KAR grid
+            asks for ranks 1, 2 and 3 one condition at a time (measured on liver: 220 +
+            354 + 556 s of train maps per split against 556 s once). Only ``ranks`` are
+            returned, so a caller does not load maps it did not ask for.
 
     Returns:
         {rank: (N, H, W) float32 array} for every rank in ``ranks`` -- a mix of loaded
@@ -152,8 +159,14 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
 
     # generate_activation_map extracts ranks 1..top_features in one pass (it cannot skip
     # ahead to a single rank), so covering every missing rank costs exactly one pass at
-    # the highest one -- generating unrequested lower ranks along the way is unavoidable,
-    # but they are used only to reach the requested ranks and are not written to disk.
+    # the highest one. With fill_missing_ranks every uncached rank up to
+    # MAX_ACTIVATION_RANK rides along in that pass and is cached too; without it the
+    # unrequested lower ranks computed on the way are discarded.
+    requested = set(missing)
+    if fill_missing_ranks:
+        missing = sorted(set(missing) | {
+            r for r in range(1, MAX_ACTIVATION_RANK + 1)
+            if not os.path.exists(rank_file_path(model_path, split, r))})
     top_features = max(missing)
     os.makedirs(os.path.dirname(rank_file_path(model_path, split, top_features)), exist_ok=True)
     per_rank_maps = {r: [] for r in missing}
@@ -183,7 +196,8 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
         temp_path = f'{path}.{os.getpid()}.tmp.npy'
         np.save(temp_path, arr)
         os.replace(temp_path, path)
-        result[r] = arr
+        if r in requested:
+            result[r] = arr
 
     csv_path = f'{model_path}/maps/{split}_activation_top_features.csv'
     with open(csv_path, 'w', newline='') as f:
