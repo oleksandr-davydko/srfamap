@@ -22,12 +22,14 @@ This module holds only the module-level per-rank caching orchestration.
 """
 import csv
 import os
+import time
 
 import numpy as np
 from tqdm import tqdm
 
 from radiomics_saliency import config
 from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator
+from radiomics_saliency.timing import report
 
 # Highest feature rank an activation map may be built for. The metrics step wants the
 # top 3, so 3 is the ceiling; a ROAR/KAR run generates only as many ranks as it actually
@@ -156,12 +158,15 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
     os.makedirs(os.path.dirname(rank_file_path(model_path, split, top_features)), exist_ok=True)
     per_rank_maps = {r: [] for r in missing}
     feature_name_rows = []
+    started = time.perf_counter()
     for i, image in enumerate(tqdm(images, desc=description)):
         maps, feature_names = saliency_map_generator.generate_activation_map(
             image, image_features[i], medians, int(predicted_labels[i]), top_features)
         for r in missing:
             per_rank_maps[r].append(np.asarray(maps[r - 1], dtype='float32'))
         feature_name_rows.append(feature_names)
+    report(f'rfam maps {split}', time.perf_counter() - started,
+           f'{n_images} images, ranks {missing}, {rfam_variant() or "legacy pyradiomics"}')
 
     for r in missing:
         arr = np.stack(per_rank_maps[r]).astype('float32')

@@ -6,6 +6,7 @@ This is the ONLY place that knows the string-name-to-function mapping, so
 rather than each hand-rolling their own if/elif chain.
 """
 from radiomics_saliency.steps import features, kar, metrics, rfam, roar, saliency, train
+from radiomics_saliency.timing import timed
 
 STEP_REGISTRY = {
     'features': features.run,
@@ -25,4 +26,5 @@ def dispatch(step_name: str, **kwargs):
         raise ValueError(
             f"Unknown pipeline step '{step_name}'; expected one of "
             f"{', '.join(sorted(STEP_REGISTRY))}.")
-    return STEP_REGISTRY[step_name](**kwargs)
+    with timed(f'step {step_name}'):
+        return STEP_REGISTRY[step_name](**kwargs)

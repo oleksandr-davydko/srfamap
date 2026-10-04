@@ -20,6 +20,7 @@ from skimage.color import gray2rgba
 from radiomics_saliency.engines import rfam_engine
 from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator
 from radiomics_saliency.feature_extraction import generate_features
+from radiomics_saliency.timing import timed
 from radiomics_saliency.visualization import blend_image_with_mask
 
 
@@ -45,23 +46,24 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
     os.makedirs(f'{model_path}/maps/activation{variant}_2', exist_ok=True)
     os.makedirs(f'{model_path}/maps/activation{variant}_3', exist_ok=True)
 
-    for i in range(test_images.shape[0]):
-        image = gray2rgba(test_images[i])
-        pred_label = int(predicted_labels_test[i])
-        true_label = int(np.asarray(test_labels[i]).reshape(-1)[0])
+    with timed('metrics visualizations'):
+        for i in range(test_images.shape[0]):
+            image = gray2rgba(test_images[i])
+            pred_label = int(predicted_labels_test[i])
+            true_label = int(np.asarray(test_labels[i]).reshape(-1)[0])
 
-        blend_image_with_mask(
-            f'{model_path}/maps/saliency/{i}_label_{pred_label}_true_{true_label}.png',
-            image, test_saliency_maps[i])
-        blend_image_with_mask(
-            f'{model_path}/maps/activation{variant}_1/{i}_label_{pred_label}_true_{true_label}.png',
-            image, rfam_test_maps[1][i])
-        blend_image_with_mask(
-            f'{model_path}/maps/activation{variant}_2/{i}_label_{pred_label}_true_{true_label}.png',
-            image, rfam_test_maps[2][i])
-        blend_image_with_mask(
-            f'{model_path}/maps/activation{variant}_3/{i}_label_{pred_label}_true_{true_label}.png',
-            image, rfam_test_maps[3][i])
+            blend_image_with_mask(
+                f'{model_path}/maps/saliency/{i}_label_{pred_label}_true_{true_label}.png',
+                image, test_saliency_maps[i])
+            blend_image_with_mask(
+                f'{model_path}/maps/activation{variant}_1/{i}_label_{pred_label}_true_{true_label}.png',
+                image, rfam_test_maps[1][i])
+            blend_image_with_mask(
+                f'{model_path}/maps/activation{variant}_2/{i}_label_{pred_label}_true_{true_label}.png',
+                image, rfam_test_maps[2][i])
+            blend_image_with_mask(
+                f'{model_path}/maps/activation{variant}_3/{i}_label_{pred_label}_true_{true_label}.png',
+                image, rfam_test_maps[3][i])
 
     def generate_activation_map_for_pertrubation(model, inputs, targets):
         # quantus hands back whatever shape compute_map_metrics passed in -- (N, 1, H, W) --
@@ -84,18 +86,22 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
         return saliency_map.reshape((1, 1) + saliency_map.shape)
 
     print('Computing faithfulness metrics...')
-    smm_metrics = saliency_map_generator.compute_map_metrics(
-        test_images, test_saliency_maps, test_labels,
-        generate_saliency_map_for_pertrubation)
-    amm_metrics = saliency_map_generator.compute_map_metrics(
-        test_images, rfam_test_maps[1], test_labels,
-        generate_activation_map_for_pertrubation)
-    amm_metrics2 = saliency_map_generator.compute_map_metrics(
-        test_images, rfam_test_maps[2], test_labels,
-        generate_activation_map_for_pertrubation)
-    amm_metrics3 = saliency_map_generator.compute_map_metrics(
-        test_images, rfam_test_maps[3], test_labels,
-        generate_activation_map_for_pertrubation)
+    with timed('metrics SMM'):
+        smm_metrics = saliency_map_generator.compute_map_metrics(
+            test_images, test_saliency_maps, test_labels,
+            generate_saliency_map_for_pertrubation)
+    with timed('metrics AMM1'):
+        amm_metrics = saliency_map_generator.compute_map_metrics(
+            test_images, rfam_test_maps[1], test_labels,
+            generate_activation_map_for_pertrubation)
+    with timed('metrics AMM2'):
+        amm_metrics2 = saliency_map_generator.compute_map_metrics(
+            test_images, rfam_test_maps[2], test_labels,
+            generate_activation_map_for_pertrubation)
+    with timed('metrics AMM3'):
+        amm_metrics3 = saliency_map_generator.compute_map_metrics(
+            test_images, rfam_test_maps[3], test_labels,
+            generate_activation_map_for_pertrubation)
 
     columns = [
         'ImageId',

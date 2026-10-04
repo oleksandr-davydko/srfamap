@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import time
 from pathlib import PurePath
 
 import numpy as np
@@ -12,6 +13,7 @@ from tqdm import tqdm
 from radiomics_saliency import config
 from radiomics_saliency.feature_extraction import FEATURE_VERSION, generate_features
 from radiomics_saliency.models import get_model
+from radiomics_saliency.timing import report, timed
 
 
 class ModelTrainer:
@@ -265,7 +267,7 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
         m = torch.load(f'{model_path}/mean_cache.pt', map_location=device)
         s = torch.load(f'{model_path}/std_cache.pt', map_location=device)
     else:
-        with torch.no_grad():
+        with torch.no_grad(), timed('features'):
             features = generate_features(images, extraction_parameters, True, masks=masks)
             test_features = generate_features(test_images, extraction_parameters, True, masks=test_masks)
             m = features[indices_train].mean(0, keepdim=True)
@@ -306,7 +308,11 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                        'warmup_epochs': int(config.warmup_epochs),
                        'snapshot_epoch': int(config.snapshot_epoch),
                        'dropout': float(config.mlp_dropout)}, f)
+        started = time.perf_counter()
         model_trainer.train_model()
+        report('training', time.perf_counter() - started,
+               f'{model_trainer.current_epoch} epochs, '
+               f'selected {model_trainer.model_metrics.get("dev", {}).get("epoch", "none")}')
     else:
         model_trainer.model.load_state_dict(
             torch.load(f'{model_path}/weights.pth', map_location=device))
