@@ -88,7 +88,11 @@ if __name__ == '__main__':
                              'arms of a depth comparison must share one value, or depth '
                              'and batch size are confounded.')
     parser.add_argument('--saliency-batch-size', type=int, default=4)
-    parser.add_argument('--saliency-n-steps', type=int, default=32)
+    parser.add_argument('--saliency-n-steps', type=int, default=32,
+                        help='Integrated-Gradients steps for SRFAMap (config.ig_rule). With the '
+                             'NGTDM presence gate (2026-10-04) the median completeness error at '
+                             '32 is 2.1%% on kermany, 1.0%% on liver; 64 halves it at twice the '
+                             'cost.')
     parser.add_argument('--attribution-mode', type=str, default='pairwise',
                         choices=['pairwise', 'ovr_margin', 'logit'],
                         help="Multi-class IG target: pairwise (predicted vs runner-up), "

@@ -39,6 +39,21 @@ mlp_dropout = 0.2
 # must then share one value or depth and batch size are confounded.
 train_batch_size = 60
 
+# Quadrature of SRFAMap's Integrated Gradients (SaliencyMapGenerator's margin target: the
+# saliency maps, the completeness check and the metrics' SMM); the step count is
+# --saliency-n-steps (default 32). 'gausslegendre' is captum's rule. 'packed' maps
+# Gauss-Legendre nodes in u on [0, 1] to a = u^p / (u^p + (1 - u)^p), p = ig_packed_power,
+# packing nodes near both path ends, where the NGTDM presence gate
+# (nn/pytorch/radiomics/ngtdm.py, PRESENCE_TAU) and GLCM's p*log(p) terms change steeply.
+# Measured with the gate on split 0 (16 test images; median relative completeness error,
+# kermany / liver): gausslegendre 32: 2.1% / 1.0%, 64: 1.0% / 0.6%; packed 32: 3.3% / 1.2%,
+# 64: 3.5% / 1.2%, 128: 1.0% / 0.4%. Without the gate (every map before 2026-10-04,
+# gausslegendre 32) kermany was 16.9% and did not improve with steps. So the gate does the
+# work; gausslegendre at 32 steps is kept (user decision, 2026-10-04: 64 would halve the
+# remaining error at twice the cost). packed stays available. RFAM's own IG (the global-feature ranking, n_steps=5) uses neither setting.
+ig_rule = 'gausslegendre'
+ig_packed_power = 3
+
 # Voxel-based extraction settings for the radiomic feature activation maps (RFAM).
 #
 # These are NOT free parameters -- PyRadiomics' defaults make the maps degenerate on

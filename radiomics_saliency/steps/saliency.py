@@ -10,7 +10,8 @@ import os
 
 import numpy as np
 
-from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator, generate_and_cache_saliency_maps
+from radiomics_saliency.engines.saliency_engine import (SaliencyMapGenerator, check_saliency_cache,
+                                                        generate_and_cache_saliency_maps, saliency_settings)
 from radiomics_saliency.models import ExplanationWrapper
 
 
@@ -78,6 +79,9 @@ def _load_cached_saliency_maps(cache_path: str, description: str):
             f'{description} cache not found at {cache_path}. Run with run_saliency=True '
             f'first to generate it, or point model_path at a directory that already has it.'
         )
+    # Refuses maps made before the NGTDM presence gate / packed IG, or under another
+    # ig_rule, so no ROAR/KAR condition or metric is computed from stale maps.
+    check_saliency_cache(cache_path)
     return np.load(cache_path)
 
 
@@ -131,9 +135,9 @@ def run(images_train, images_dev, images_test,
         with open(f'{model_path}/completeness.json', 'w') as f:
             json.dump({
                 **summary,
-                'attribution_mode': saliency_map_generator.attribution_mode,
-                'n_steps': saliency_map_generator.default_n_steps,
-                'eg_samples': saliency_map_generator.eg_samples,
+                **saliency_settings(saliency_map_generator.default_n_steps,
+                                    saliency_map_generator.attribution_mode,
+                                    saliency_map_generator.eg_samples),
                 'sample_size': completeness_sample,
                 'per_image': records,
             }, f, indent=2)

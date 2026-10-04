@@ -11,6 +11,7 @@ RFAM-specific module-level functions that operate on this class from outside.
 Moved out of ``radiomics_saliency/saliency.py`` (no behavior change) as part of splitting
 that file into an engine layer.
 """
+import json
 import os
 import sys
 import time
@@ -34,6 +35,88 @@ from radiomics_saliency.feature_extraction import (
     prepare_radiomics_rs_image,
 )
 from radiomics_saliency.models import MultiClassIGTarget, RadiomicMatricesVectorizer, RadiomicsMLPExplanationWrapper
+from nn.pytorch.radiomics import ngtdm
+
+
+def packed_nodes(n_steps: int, power: int):
+    """Quadrature nodes and weights on [0, 1] packed near both ends: Gauss-Legendre nodes
+    u_k with weights w_k, mapped through a(u) = u^p / (u^p + (1 - u)^p), weights
+    w_k * a'(u_k) with a'(u) = p (u (1 - u))^(p - 1) / (u^p + (1 - u)^p)^2. power 1 is
+    plain Gauss-Legendre. Returns (alphas, weights) as float64 numpy arrays."""
+    u, w = np.polynomial.legendre.leggauss(int(n_steps))
+    u, w = (u + 1) / 2, w / 2
+    if power == 1:
+        return u, w
+    up, vp = u ** power, (1 - u) ** power
+    alphas = up / (up + vp)
+    weights = w * power * (u * (1 - u)) ** (power - 1) / (up + vp) ** 2
+    return alphas, weights
+
+
+class PackedIntegratedGradients:
+    """Integrated Gradients on the straight path baseline -> input with nodes packed near
+    both path ends (``packed_nodes``; config.ig_rule = 'packed'). Same call signature as
+    the subset of captum's ``IntegratedGradients.attribute`` used here, and the same
+    step-major layout of the expanded batch (row k*N + i = node k of example i), which
+    MultiClassIGTarget's target tiling relies on. Like captum without
+    internal_batch_size, all n_steps x N points go through one forward/backward."""
+
+    def __init__(self, forward_func, power: int):
+        self.forward_func = forward_func
+        self.power = int(power)
+
+    def attribute(self, inputs, baselines=None, target=0, n_steps=32):
+        if baselines is None:
+            baselines = torch.zeros_like(inputs)
+        alphas, weights = packed_nodes(n_steps, self.power)
+        shape = (-1,) + (1,) * inputs.dim()
+        alphas = torch.as_tensor(alphas, dtype=inputs.dtype, device=inputs.device).reshape(shape)
+        weights = torch.as_tensor(weights, dtype=inputs.dtype, device=inputs.device).reshape(shape)
+        delta = (inputs - baselines).detach()
+        points = (baselines.detach().unsqueeze(0) + alphas * delta.unsqueeze(0))
+        points = points.reshape((-1,) + tuple(inputs.shape[1:])).requires_grad_(True)
+        with torch.enable_grad():
+            output = self.forward_func(points)[:, target]
+            gradients, = torch.autograd.grad(output.sum(), points)
+        gradients = gradients.reshape((alphas.shape[0],) + tuple(inputs.shape))
+        return (weights * gradients).sum(dim=0) * delta
+
+
+def saliency_settings(n_steps, attribution_mode, eg_samples):
+    """Everything a cached saliency map depends on besides the model and the images; kept
+    next to each map (maps/<split>_saliency_raw_meta.json) so a cache made under other
+    settings -- in particular every map from before the NGTDM presence gate and packed IG
+    of 2026-10-04, which has no meta file -- is refused instead of silently reused."""
+    return {'ig_rule': config.ig_rule,
+            'ig_packed_power': int(config.ig_packed_power) if config.ig_rule == 'packed' else None,
+            'ngtdm_presence_tau': float(ngtdm.PRESENCE_TAU),
+            'n_steps': int(n_steps), 'attribution_mode': attribution_mode,
+            'eg_samples': int(eg_samples)}
+
+
+def saliency_meta_path(cache_path: str) -> str:
+    """maps/train_saliency_raw.npy -> maps/train_saliency_raw_meta.json. One per map, so a
+    regeneration interrupted between train and test cannot vouch for a stale test map."""
+    return os.path.splitext(cache_path)[0] + '_meta.json'
+
+
+def check_saliency_cache(cache_path: str, expected: dict = None):
+    """Raise unless the saliency map cache at cache_path was written under ``expected``
+    settings (or, with expected None, under the current ig_rule / power / NGTDM tau)."""
+    meta_path = saliency_meta_path(cache_path)
+    if not os.path.exists(meta_path):
+        raise RuntimeError(
+            f'{cache_path} has no {os.path.basename(meta_path)}: it predates the NGTDM '
+            f'presence gate and packed IG (2026-10-04) and is stale. Regenerate it '
+            f'(--step saliency --regenerate-saliency) or move it away.')
+    with open(meta_path) as f:
+        found = json.load(f)
+    keys = expected.keys() if expected is not None else ('ig_rule', 'ig_packed_power', 'ngtdm_presence_tau')
+    current = expected if expected is not None else saliency_settings(0, None, 0)
+    mismatched = {k: (found.get(k), current[k]) for k in keys if found.get(k) != current[k]}
+    if mismatched:
+        raise RuntimeError(f'{cache_path} was made under other saliency settings '
+                           f'(found, current): {mismatched}. Regenerate it.')
 
 
 class SaliencyMapGenerator:
@@ -65,7 +148,13 @@ class SaliencyMapGenerator:
         self.eg_baseline_chunk = max(1, int(eg_baseline_chunk))
         self.baseline_pool = None  # [P, D] vectorized training texture matrices
         self.margin_target = MultiClassIGTarget(self.wrapped_mlp, mode=attribution_mode).to(device)
-        self.margin_integrated_gradients = IntegratedGradients(self.margin_target)
+        if config.ig_rule == 'packed':
+            self.margin_integrated_gradients = PackedIntegratedGradients(
+                self.margin_target, config.ig_packed_power)
+        elif config.ig_rule == 'gausslegendre':
+            self.margin_integrated_gradients = IntegratedGradients(self.margin_target)
+        else:
+            raise ValueError(f"unknown config.ig_rule {config.ig_rule!r}")
         self.vectorizer = RadiomicMatricesVectorizer(self.feature_configs)
         self.activation_extractors = {}
         self.profile_enabled = False
@@ -580,14 +669,18 @@ def generate_and_cache_saliency_maps(images, predicted_labels, saliency_map_gene
     Returns:
         Array of saliency maps
     """
+    batch_size = max(1, int(kwargs.get('saliency_batch_size', 4)))
+    n_steps = int(kwargs.get('saliency_n_steps', 32))
+    settings = saliency_settings(n_steps, saliency_map_generator.attribution_mode,
+                                 saliency_map_generator.eg_samples)
     # --regenerate-saliency ignores an existing cache and overwrites it, e.g. after a fix
-    # to the attribution path that leaves the base model valid.
+    # to the attribution path that leaves the base model valid. A cache made under other
+    # settings (saliency_meta.json) is refused rather than reused.
     if os.path.exists(cache_path) and not kwargs.get('regenerate_saliency', False):
+        check_saliency_cache(cache_path, settings)
         return np.load(cache_path)
 
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    batch_size = max(1, int(kwargs.get('saliency_batch_size', 4)))
-    n_steps = int(kwargs.get('saliency_n_steps', 32))
     saliency_maps = []
     for batch_start in tqdm(range(0, len(images), batch_size), desc=description):
         batch_end = min(batch_start + batch_size, len(images))
@@ -598,4 +691,6 @@ def generate_and_cache_saliency_maps(images, predicted_labels, saliency_map_gene
             batch_size=batch_size))
     saliency_maps = np.concatenate(saliency_maps, axis=0) if saliency_maps else np.empty(images.shape, dtype='float32')
     np.save(cache_path, saliency_maps)
+    with open(saliency_meta_path(cache_path), 'w') as f:
+        json.dump(settings, f, indent=2)
     return saliency_maps

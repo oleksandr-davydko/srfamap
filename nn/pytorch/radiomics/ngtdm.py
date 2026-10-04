@@ -1,5 +1,31 @@
 import torch
 
+# Scale of the soft "grey level present" gate 1 - exp(-n / tau) that replaces n > 0.
+#
+# PyRadiomics' NGTDM uses only grey levels present in the image: Ngp (the number of
+# levels with n_i > 0) and pairs of present levels. As a hard test that is a step
+# function with zero gradient, and on an Integrated-Gradients path b + a (x - b) a level
+# absent at one end switches on or off exactly AT that end (a = 0+ or a = 1-), where no
+# quadrature node lands. Measured on split 0 (Radiomics-ROAR-Methodology.md section 9.6):
+# that jump was 14% of the explained output change on kermany, 2.5% on liver, and adding
+# IG steps did not reduce it.
+#
+# n_i is a pixel count, so a present level has n >= 1 and the gate is 1 - exp(-20), which
+# is 1.0 in float32: every feature on a real image (or a sliding-window / Vuong kernel) is
+# bit-identical to the hard test. Only fractional counts -- the interior of an IG path --
+# see the smooth rise, which IG then integrates: the kermany completeness error fell from
+# 16.9% to 2.1% at the same 32 Gauss-Legendre steps (radiomics_saliency/config.py, ig_rule).
+# 0 restores the hard test.
+PRESENCE_TAU = 0.05
+
+
+def presence(n: torch.Tensor, tau: float = None) -> torch.Tensor:
+    """Soft indicator of n > 0 for non-negative counts n (see PRESENCE_TAU)."""
+    tau = PRESENCE_TAU if tau is None else tau
+    if tau <= 0:
+        return (n > 0).to(n.dtype)
+    return 1 - torch.exp(-n.clamp_min(0) / tau)
+
 
 class NgtdmFeatures(torch.nn.Module):
     def __init__(self):
@@ -22,6 +48,9 @@ class NgtdmFeatures(torch.nn.Module):
 
         Every division goes through ``torch.where`` with a safe denominator in the branch
         that is discarded, so a degenerate example cannot put NaN into the gradient.
+
+        "Present" is the soft gate ``presence(n)`` (see PRESENCE_TAU): identical to
+        ``n > 0`` on integer counts, differentiable in between.
         """
         if inp.dim() == 4:
             inp = inp[:, 0]
@@ -31,8 +60,8 @@ class NgtdmFeatures(torch.nn.Module):
         gray_levels = x.shape[1]
         n = x[:, :, 0]                                   # voxels per grey level  [B, G]
         s = x[:, :, 2]                                   # s_i                    [B, G]
-        present = n > 0                                  # [B, G]
-        pair = (present[:, :, None] & present[:, None, :]).to(x.dtype)   # p_i, p_j != 0
+        present = presence(n)                            # ~ n > 0, [B, G]
+        pair = present[:, :, None] * present[:, None, :]  # ~ p_i, p_j != 0
         i = torch.arange(1, gray_levels + 1, device=x.device, dtype=x.dtype)
         diff_sq = (i[:, None] - i[None, :]) ** 2         # (i - j)^2  [G, G]
         absdiff = torch.abs(i[:, None] - i[None, :])     # |i - j|    [G, G]
@@ -42,7 +71,7 @@ class NgtdmFeatures(torch.nn.Module):
 
         nvp = n.sum(dim=1)                               # [B]
         p = n / safe(nvp)[:, None]                       # p_i        [B, G]
-        ngp = present.sum(dim=1).to(x.dtype)             # grey levels with p_i > 0
+        ngp = present.sum(dim=1)                         # grey levels with p_i > 0
         ps = p * s
         sum_ps = ps.sum(dim=1)
         sum_s = s.sum(dim=1)

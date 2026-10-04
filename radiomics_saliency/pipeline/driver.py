@@ -237,12 +237,15 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
         computes_attributions=(step_name in ('saliency', 'rfam', 'metrics')), **kwargs)
 
     if step_name == 'saliency':
+        # The CLI's common kwargs carry run_saliency (from --skip-saliency-generation);
+        # this step always generates, so drop it rather than pass the keyword twice.
+        step_kwargs = {k: v for k, v in kwargs.items() if k not in ('run_saliency', 'needs_saliency_maps')}
         return router.dispatch(
             'saliency', images_train=images[indices_train], images_dev=images[indices_dev],
             images_test=test_images, predicted_labels_train=predicted_labels_train,
             predicted_labels_dev=predicted_labels_dev, predicted_labels_test=predicted_labels_test,
             saliency_map_generator=saliency_map_generator, model_path=model_path,
-            run_saliency=True, needs_saliency_maps=True, **kwargs)
+            run_saliency=True, needs_saliency_maps=True, **step_kwargs)
 
     if step_name == 'rfam':
         rank = int(kwargs.get('activation_rank', 1))
