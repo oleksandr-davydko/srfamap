@@ -269,13 +269,18 @@ def get_method_features_list(method: str):
     }[method])
 
 
+def glszm_width():
+    """Zone-size columns of the classifier's GLSZM (config.glszm_max_size, 0 = image width)."""
+    return config.glszm_max_size or config.image_max_width
+
+
 def get_feature_number(method):
     if method == 'glcm':
         return 256 * 256
     elif method == 'glrlm':
         return 256 * config.image_max_width
     elif method == 'glszm':
-        return 256 * config.image_max_width
+        return 256 * glszm_width()
     elif method == 'gldm':
         return 256 * 256
     elif method == 'ngtdm':
@@ -305,7 +310,7 @@ def get_matrix_shape(method):
     elif method == 'glrlm':
         return (256, config.image_max_width)
     elif method == 'glszm':
-        return (256, config.image_max_width)
+        return (256, glszm_width())
     elif method == 'gldm':
         return (256, 256)
     elif method == 'ngtdm':

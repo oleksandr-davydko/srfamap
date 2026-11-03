@@ -28,7 +28,7 @@ import numpy as np
 from tqdm import tqdm
 
 from radiomics_saliency import config
-from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator
+from radiomics_saliency.engines.saliency_engine import FEATURE_SELECTIONS, SaliencyMapGenerator
 from radiomics_saliency.timing import report
 
 # Highest feature rank an activation map may be built for. The metrics step wants the
@@ -38,6 +38,32 @@ from radiomics_saliency.timing import report
 # rank), so a run asking for the union of what ROAR and metrics need is the efficient
 # shape: one pass up to the highest requested rank, not one pass per rank.
 MAX_ACTIVATION_RANK = 3
+
+# Besides ranks 1..3, two control features (2026-10-09 follow-up experiment): 'neg', the
+# most negatively attributed feature, and 'zero', the least valuable one (smallest
+# |attribution|); see saliency_engine.select_feature_indices. Both are built together in
+# one pass and never with the ranks, so asking for them never rebuilds ranks 1-3.
+EXTRA_SELECTIONS = FEATURE_SELECTIONS
+
+
+def parse_activation_rank(value):
+    """An RFAM selection key from the CLI/config: 1..MAX_ACTIVATION_RANK as an int, or one
+    of EXTRA_SELECTIONS as a string."""
+    if isinstance(value, str) and value in EXTRA_SELECTIONS:
+        return value
+    try:
+        rank = int(value)
+    except (TypeError, ValueError):
+        rank = None
+    if rank is None or not 1 <= rank <= MAX_ACTIVATION_RANK:
+        raise ValueError(f'activation_rank must be in 1..{MAX_ACTIVATION_RANK} or one of '
+                         f'{", ".join(EXTRA_SELECTIONS)}; got {value!r}.')
+    return rank
+
+
+def selection_label(selection) -> str:
+    """'rank1'..'rank3', 'neg', 'zero' -- the selection's part of every file name."""
+    return selection if selection in EXTRA_SELECTIONS else f'rank{int(selection)}'
 
 
 def configure(method=None, backend=None, bin_width=None, kernel_radius=None, median_threshold=None,
@@ -102,11 +128,12 @@ def rank_file_path(model_path: str, split: str, rank: int) -> str:
 
     The name encodes the RFAM variant (``rfam_variant``), so changing any RFAM setting
     never picks up a cache built another way; legacy PyRadiomics maps keep their original
-    name."""
+    name. ``rank`` is any selection key (``parse_activation_rank``): the control features
+    are ``{split}_activation_neg...`` / ``{split}_activation_zero...``."""
     core, binary = _variant_parts()
     tag = f'_{core}' if core else ''
     kind = 'binary' if binary else 'raw'
-    return f'{model_path}/maps/{split}_activation_rank{int(rank)}{tag}_{kind}.npy'
+    return f'{model_path}/maps/{split}_activation_{selection_label(parse_activation_rank(rank))}{tag}_{kind}.npy'
 
 
 def generate_and_cache_activation_ranks(images, image_features, predicted_labels, medians,
@@ -128,15 +155,19 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
             354 + 556 s of train maps per split against 556 s once). Only ``ranks`` are
             returned, so a caller does not load maps it did not ask for.
 
+        ``ranks`` may also hold the control features EXTRA_SELECTIONS ('neg', 'zero').
+        They are filled among themselves (one pass builds both) but never trigger
+        ranks 1-3, and vice versa.
+
     Returns:
         {rank: (N, H, W) float32 array} for every rank in ``ranks`` -- a mix of loaded
         (already-cached) and freshly generated arrays.
     """
-    ranks = sorted({int(r) for r in ranks})
-    if not ranks:
+    keys = {parse_activation_rank(r) for r in ranks}
+    if not keys:
         return {}
-    if not all(1 <= r <= MAX_ACTIVATION_RANK for r in ranks):
-        raise ValueError(f'ranks must be in 1..{MAX_ACTIVATION_RANK}; got {ranks}.')
+    ranks = sorted(k for k in keys if k not in EXTRA_SELECTIONS) + \
+        [s for s in EXTRA_SELECTIONS if s in keys]
 
     n_images = len(images)
     result = {}
@@ -163,20 +194,36 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
     # MAX_ACTIVATION_RANK rides along in that pass and is cached too; without it the
     # unrequested lower ranks computed on the way are discarded.
     requested = set(missing)
+    missing_ranks = [r for r in missing if r not in EXTRA_SELECTIONS]
+    missing_extra = [s for s in missing if s in EXTRA_SELECTIONS]
     if fill_missing_ranks:
-        missing = sorted(set(missing) | {
-            r for r in range(1, MAX_ACTIVATION_RANK + 1)
-            if not os.path.exists(rank_file_path(model_path, split, r))})
-    top_features = max(missing)
-    os.makedirs(os.path.dirname(rank_file_path(model_path, split, top_features)), exist_ok=True)
+        if missing_ranks:
+            missing_ranks = sorted(set(missing_ranks) | {
+                r for r in range(1, MAX_ACTIVATION_RANK + 1)
+                if not os.path.exists(rank_file_path(model_path, split, r))})
+        if missing_extra:
+            missing_extra = [s for s in EXTRA_SELECTIONS
+                             if s in missing_extra or not os.path.exists(rank_file_path(model_path, split, s))]
+    missing = missing_ranks + missing_extra
+    top_features = max(missing_ranks) if missing_ranks else 0
+    # One pass covers ranks 1..top_features (the computed-on-the-way lower ranks are
+    # discarded unless missing) plus the control features; position of each key in the
+    # generator's output:
+    selections = list(range(1, top_features + 1)) + missing_extra
+    position = {s: i for i, s in enumerate(selections)}
+    os.makedirs(os.path.dirname(rank_file_path(model_path, split, missing[0])), exist_ok=True)
     per_rank_maps = {r: [] for r in missing}
     feature_name_rows = []
     started = time.perf_counter()
     for i, image in enumerate(tqdm(images, desc=description)):
-        maps, feature_names = saliency_map_generator.generate_activation_map(
-            image, image_features[i], medians, int(predicted_labels[i]), top_features)
+        if missing_extra:
+            maps, feature_names = saliency_map_generator.generate_activation_map(
+                image, image_features[i], medians, int(predicted_labels[i]), selections=selections)
+        else:
+            maps, feature_names = saliency_map_generator.generate_activation_map(
+                image, image_features[i], medians, int(predicted_labels[i]), top_features)
         for r in missing:
-            per_rank_maps[r].append(np.asarray(maps[r - 1], dtype='float32'))
+            per_rank_maps[r].append(np.asarray(maps[position[r]], dtype='float32'))
         feature_name_rows.append(feature_names)
     report(f'rfam maps {split}', time.perf_counter() - started,
            f'{n_images} images, ranks {missing}, {rfam_variant() or "legacy pyradiomics"}')
@@ -199,12 +246,22 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
         if r in requested:
             result[r] = arr
 
-    csv_path = f'{model_path}/maps/{split}_activation_top_features.csv'
-    with open(csv_path, 'w', newline='') as f:
-        writer = csv.writer(f, delimiter=';')
-        writer.writerow(['ImageId'] + [f'Top{i + 1}' for i in range(top_features)])
-        for i, names in enumerate(feature_name_rows):
-            image_id = ids[i] if ids is not None else i
-            writer.writerow([image_id] + names)
+    # Feature names per image: ranks in the Top-N table as always; the control features
+    # in a table of their own, so building them never overwrites the ranks' table.
+    tables = []
+    if top_features:
+        tables.append((f'{model_path}/maps/{split}_activation_top_features.csv',
+                       [f'Top{r}' for r in range(1, top_features + 1)],
+                       [position[r] for r in range(1, top_features + 1)]))
+    if missing_extra:
+        tables.append((f'{model_path}/maps/{split}_activation_control_features.csv',
+                       [s.capitalize() for s in missing_extra], [position[s] for s in missing_extra]))
+    for csv_path, header, columns in tables:
+        with open(csv_path, 'w', newline='') as f:
+            writer = csv.writer(f, delimiter=';')
+            writer.writerow(['ImageId'] + header)
+            for i, names in enumerate(feature_name_rows):
+                image_id = ids[i] if ids is not None else i
+                writer.writerow([image_id] + [names[c] for c in columns])
 
     return result

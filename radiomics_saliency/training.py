@@ -127,7 +127,7 @@ class ModelTrainer:
 
     def train_model(self):
         criterion = torch.nn.CrossEntropyLoss(weight=self.class_weights)
-        optimizer = torch.optim.Adam(self.model.parameters(), lr=1e-4)
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=float(config.learning_rate))
         epochs_without_improvement = 0
         # 'mcc': higher is better, starting from 0 so a single-class model (MCC 0) never
         # counts as an improvement. 'loss': lower is better, so the first epoch always
@@ -232,13 +232,26 @@ def _check_feature_version(model_path, skip_training):
     if not (has_cache or loads_weights):
         return
     stamp = f'{model_path}/feature_version.json'
-    found = json.load(open(stamp)).get('feature_version', 1) if os.path.exists(stamp) else 1
+    data = json.load(open(stamp)) if os.path.exists(stamp) else {}
+    found = data.get('feature_version', 1)
     if found != FEATURE_VERSION:
         raise RuntimeError(
             f'{model_path} holds features/weights from texture-feature definition version '
             f'{found}, but the code is at version {FEATURE_VERSION}. They cannot be reused: '
             f'run into a fresh results directory (or delete this split\'s caches, weights '
             f'and maps) so the base model is retrained on the current features.')
+    # A stamp without the key predates --grey-levels: those runs all used the raw 256.
+    found_levels = data.get('grey_levels', 256)
+    if found_levels != config.grey_levels:
+        raise RuntimeError(
+            f'{model_path} holds features/weights computed at {found_levels} grey levels, but '
+            f'this run quantises to {config.grey_levels}. Run into a fresh results directory.')
+    # Likewise --glszm-max-size: no key = 0, the image width every earlier run used.
+    found_glszm = data.get('glszm_max_size', 0)
+    if found_glszm != config.glszm_max_size:
+        raise RuntimeError(
+            f'{model_path} holds features/weights with GLSZM max zone size {found_glszm} (0 = image '
+            f'width), but this run uses {config.glszm_max_size}. Run into a fresh results directory.')
 
 
 def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_images,
@@ -288,7 +301,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
             torch.save(m, f'{model_path}/mean_cache.pt')
             torch.save(s, f'{model_path}/std_cache.pt')
             with open(f'{model_path}/feature_version.json', 'w') as f:
-                json.dump({'feature_version': FEATURE_VERSION}, f)
+                json.dump({'feature_version': FEATURE_VERSION, 'grey_levels': int(config.grey_levels),
+                           'glszm_max_size': int(config.glszm_max_size)}, f)
     feature_count = features.shape[1]
     # Create and train model
     seed = None if seed_key is None else training_seed(seed_key, attempt)
@@ -307,7 +321,8 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                        'class_weighting': config.class_weighting,
                        'warmup_epochs': int(config.warmup_epochs),
                        'snapshot_epoch': int(config.snapshot_epoch),
-                       'dropout': float(config.mlp_dropout)}, f)
+                       'dropout': float(config.mlp_dropout),
+                       'learning_rate': float(config.learning_rate)}, f)
         started = time.perf_counter()
         model_trainer.train_model()
         report('training', time.perf_counter() - started,

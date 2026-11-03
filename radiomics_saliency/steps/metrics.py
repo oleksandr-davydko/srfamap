@@ -24,9 +24,60 @@ from radiomics_saliency.timing import timed
 from radiomics_saliency.visualization import blend_image_with_mask
 
 
+def _standardised_features(images, extraction_parameters, saliency_map_generator):
+    """Global features of ``images``, z-scored as the classifier sees them.
+
+    ``generate_activation_map`` ranks the features with Integrated Gradients on the bare
+    MLP, which was trained on features standardised with the split's training mean and
+    standard deviation; the RFAM step passes such standardised features. Relative Input
+    Stability must re-explain a perturbed image the same way. Until 2026-10-11 it passed the
+    raw features, so the ranking -- and hence the mapped feature -- differed from the stored
+    map's even on an unperturbed image, and every RFAM stability value compared maps of
+    different features. The statistics are the ones the explanation wrapper already holds.
+    """
+    features = generate_features(images, extraction_parameters, False)
+    wrapper = saliency_map_generator.wrapped_mlp
+    return (features - wrapper.mean.to(features.device)) / wrapper.std.to(features.device)
+
+
+def rfam_explainer(saliency_map_generator, extraction_parameters, medians, selection):
+    """Relative Input Stability's re-explanation of a perturbed image with the RFAM of
+    ``selection`` (rank 1-3 or a control). It must be the SAME selection as the stored map:
+    until 2026-10-09 every rank was re-explained with rank 1, so AMM2/AMM3 stability
+    compared the rank-2/3 map with a rank-1 map (faithfulness and sparseness never call this)."""
+    def generate_activation_map_for_pertrubation(model, inputs, targets):
+        # quantus hands back whatever shape compute_map_metrics passed in -- (N, 1, H, W) --
+        # so drop the channel axis to get plain (N, H, W) images again.
+        if inputs.ndim == 4 and inputs.shape[1] == 1:
+            inputs = inputs[:, 0]
+        features = _standardised_features(inputs, extraction_parameters, saliency_map_generator)
+        activation_map, _ = saliency_map_generator.generate_activation_map(
+            inputs[0], features[0], medians, int(targets[0]), selections=[selection])
+        activation_map = np.asarray(activation_map)[0]
+        # Match the (N, 1, H, W) convention compute_map_metrics passes as a_batch/x_batch,
+        # so quantus's own reshape/compare logic sees consistent shapes throughout.
+        return activation_map.reshape((1, 1) + activation_map.shape).astype('float64')
+    return generate_activation_map_for_pertrubation
+
+
+def saliency_explainer(saliency_map_generator):
+    """Relative Input Stability's re-explanation of a perturbed image with the SRFAMap."""
+    def generate_saliency_map_for_pertrubation(model, inputs, targets):
+        if inputs.ndim == 4 and inputs.shape[1] == 1:
+            inputs = inputs[:, 0]
+        saliency_map = saliency_map_generator.generate_saliency_map(inputs[0].astype('uint8'), int(targets[0]))
+        return saliency_map.reshape((1, 1) + saliency_map.shape)
+    return generate_saliency_map_for_pertrubation
+
+
 def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: dict,
         predicted_labels_test, test_features, medians,
-        saliency_map_generator: SaliencyMapGenerator, extraction_parameters, model_path):
+        saliency_map_generator: SaliencyMapGenerator, extraction_parameters, model_path,
+        selections=(1, 2, 3)):
+    if tuple(selections) != (1, 2, 3):
+        return _run_controls(test_images, test_labels, test_ids, rfam_test_maps,
+                             predicted_labels_test, medians, saliency_map_generator,
+                             extraction_parameters, model_path, selections)
     for rank in (1, 2, 3):
         if rank not in rfam_test_maps:
             raise ValueError(
@@ -65,43 +116,35 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
                 f'{model_path}/maps/activation{variant}_3/{i}_label_{pred_label}_true_{true_label}.png',
                 image, rfam_test_maps[3][i])
 
-    def generate_activation_map_for_pertrubation(model, inputs, targets):
-        # quantus hands back whatever shape compute_map_metrics passed in -- (N, 1, H, W) --
-        # so drop the channel axis to get plain (N, H, W) images again.
-        if inputs.ndim == 4 and inputs.shape[1] == 1:
-            inputs = inputs[:, 0]
-        features = generate_features(inputs, extraction_parameters, False)
-        activation_map, _ = saliency_map_generator.generate_activation_map(
-            inputs[0], features[0], medians, int(targets[0]))
-        activation_map = np.asarray(activation_map)[0]
-        # Match the (N, 1, H, W) convention compute_map_metrics passes as a_batch/x_batch,
-        # so quantus's own reshape/compare logic sees consistent shapes throughout.
-        activation_map = activation_map.reshape((1, 1) + activation_map.shape).astype('float64')
-        return activation_map
+    def activation_explainer(rank):
+        return rfam_explainer(saliency_map_generator, extraction_parameters, medians, rank)
 
-    def generate_saliency_map_for_pertrubation(model, inputs, targets):
-        if inputs.ndim == 4 and inputs.shape[1] == 1:
-            inputs = inputs[:, 0]
-        saliency_map = saliency_map_generator.generate_saliency_map(inputs[0].astype('uint8'), int(targets[0]))
-        return saliency_map.reshape((1, 1) + saliency_map.shape)
+    generate_saliency_map_for_pertrubation = saliency_explainer(saliency_map_generator)
 
+    # Every map explains the PREDICTED class, so the metrics must score that class too:
+    # Faithfulness Correlation reads the model output for this target and Relative Input
+    # Stability re-explains the perturbed image for it. Until 2026-11-01 the true labels were
+    # passed, so on misclassified images a predicted-class map was scored against the true
+    # class (scripts/fcris_pred_unit.py recomputes those rows). One (1,) row per image, like
+    # test_labels: quantus hands labels[i] to the explainers, which read targets[0].
+    targets = np.asarray(predicted_labels_test).reshape(-1, 1)
     print('Computing faithfulness metrics...')
     with timed('metrics SMM'):
         smm_metrics = saliency_map_generator.compute_map_metrics(
-            test_images, test_saliency_maps, test_labels,
+            test_images, test_saliency_maps, targets,
             generate_saliency_map_for_pertrubation)
     with timed('metrics AMM1'):
         amm_metrics = saliency_map_generator.compute_map_metrics(
-            test_images, rfam_test_maps[1], test_labels,
-            generate_activation_map_for_pertrubation)
+            test_images, rfam_test_maps[1], targets,
+            activation_explainer(1))
     with timed('metrics AMM2'):
         amm_metrics2 = saliency_map_generator.compute_map_metrics(
-            test_images, rfam_test_maps[2], test_labels,
-            generate_activation_map_for_pertrubation)
+            test_images, rfam_test_maps[2], targets,
+            activation_explainer(2))
     with timed('metrics AMM3'):
         amm_metrics3 = saliency_map_generator.compute_map_metrics(
-            test_images, rfam_test_maps[3], test_labels,
-            generate_activation_map_for_pertrubation)
+            test_images, rfam_test_maps[3], targets,
+            activation_explainer(3))
 
     columns = [
         'ImageId',
@@ -137,3 +180,42 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
 
     faithfulness_metrics_df = pd.DataFrame(columns=columns, data=faithfulness_metrics_data)
     faithfulness_metrics_df.to_csv(f'{model_path}/faithfulness{variant}.csv', sep=';')
+
+
+def _run_controls(test_images, test_labels, test_ids, rfam_test_maps, predicted_labels_test,
+                  medians, saliency_map_generator, extraction_parameters, model_path, selections):
+    """Metrics of control-feature RFAMs ('neg', 'zero'; rfam_engine.EXTRA_SELECTIONS), one
+    file per control: ``faithfulness_<variant>_<control>.csv`` with AMM<control>_* columns
+    (the SMM and ranks 1-3 are in faithfulness_<variant>.csv already). Relative Input
+    Stability re-explains each perturbed image with the SAME control selection -- the
+    feature is re-picked from the perturbed image's own feature IG, as a fresh RFAM would."""
+    label = rfam_engine.rfam_variant()
+    variant = f'_{label}' if label else ''
+    for selection in selections:
+        if selection not in rfam_engine.EXTRA_SELECTIONS:
+            raise ValueError(f'control metrics take {rfam_engine.EXTRA_SELECTIONS}; got {selection!r}')
+        if selection not in rfam_test_maps:
+            raise ValueError(f'steps.metrics.run needs the {selection!r} RFAM test maps')
+        maps = rfam_test_maps[selection]
+        out_dir = f'{model_path}/maps/activation{variant}_{selection}'
+        os.makedirs(out_dir, exist_ok=True)
+        with timed(f'metrics visualizations {selection}'):
+            for i in range(test_images.shape[0]):
+                pred_label = int(predicted_labels_test[i])
+                true_label = int(np.asarray(test_labels[i]).reshape(-1)[0])
+                blend_image_with_mask(f'{out_dir}/{i}_label_{pred_label}_true_{true_label}.png',
+                                      gray2rgba(test_images[i]), maps[i])
+
+        explain = rfam_explainer(saliency_map_generator, extraction_parameters, medians, selection)
+        with timed(f'metrics AMM{selection}'):
+            m = saliency_map_generator.compute_map_metrics(
+                test_images, maps, np.asarray(predicted_labels_test).reshape(-1, 1), explain)
+        prefix = f'AMM{selection}'
+        columns = ['ImageId', f'{prefix}_FaithfulnessCorrelation', f'{prefix}_Sparseness',
+                   f'{prefix}_RelativeInputStability']
+        data = np.column_stack([
+            np.asarray(test_ids if test_ids is not None else np.arange(test_images.shape[0])),
+            np.asarray(m['faithfulnessCorrelation']), np.asarray(m['sparseness']),
+            np.asarray(m['relativeInputStability'])])
+        pd.DataFrame(columns=columns, data=data).to_csv(
+            f'{model_path}/faithfulness{variant}_{selection}.csv', sep=';')

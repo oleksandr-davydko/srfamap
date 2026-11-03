@@ -24,7 +24,7 @@ import skimage.io as skio
 from skimage.color import gray2rgba
 
 from radiomics_saliency.engines import rfam_engine
-from radiomics_saliency.engines.selection import build_high_saliency_exclusion_masks
+from radiomics_saliency.engines.selection import build_high_saliency_exclusion_masks, class_prior_maps
 from radiomics_saliency.training import base_seed_key, train_and_evaluate_model
 from radiomics_saliency.visualization import prepare_images_for_serialization
 
@@ -36,13 +36,14 @@ from radiomics_saliency.visualization import prepare_images_for_serialization
 # _saliency_selection_mask itself raises on an unknown sign. 'negtop' is deliberately
 # excluded: it is not a standalone reported condition, only the internal counterpart
 # 'both' is built from (postop(n) union negtop(n)).
-VALID_ROAR_SIGNS = ('postop', 'random-control', 'least-attributed', 'both')
+VALID_ROAR_SIGNS = ('postop', 'random-control', 'least-attributed', 'both', 'class-prior')
 
 _SIGN_DESCRIPTIONS = {
     'postop': 'highest positively attributed (ranked among positives)',
     'random-control': 'uniformly random over all non-background pixels',
     'least-attributed': 'least-attributed tissue pixels (bottom of the ranking)',
     'both': 'highest positively AND highest negatively attributed',
+    'class-prior': "random tissue pixels drawn from the predicted class's average postop mask",
 }
 
 
@@ -58,6 +59,8 @@ def output_dir(model_path, roar_sign, roar_percent, roar_invert, roar_map, activ
     dir_prefix = 'keep' if roar_invert else 'retrained'
     if roar_map == 'saliency':
         map_label = ''
+    elif roar_map == 'occlusion':
+        map_label = 'occ_'
     else:
         # The RFAM variant (sliding/Vuong, backend, binning, ...) is part of the name, so
         # runs of different variants on one model never share a directory. Legacy
@@ -73,7 +76,7 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
         roar_sign: str, roar_percent: float, roar_invert: bool,
         roar_map: str = 'saliency', activation_rank: int = None,
         random_seed: int = 0, skip_training: bool, model_type_name: str,
-        roar_only: bool = False, train_attempt: int = 0):
+        roar_only: bool = False, train_attempt: int = 0, predicted_labels: dict = None):
     """Remove (ROAR) or keep-only (KAR, roar_invert=True) the selected pixels and
     retrain. Returns (roar_dir, model_retrained, model_trainer_retrained).
 
@@ -81,6 +84,10 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
     explanation arrays. ``ranking_maps``, if given, lets a caller that already holds
     the arrays in memory this run skip the redundant disk read for any split it
     supplies; it is a performance option only, not required for correctness.
+
+    ``predicted_labels``: {'train', 'dev', 'test'} -> the base model's predicted class per
+    image, needed only by roar_sign='class-prior' (the class whose prior each image draws
+    from; the priors themselves come from the training images and their predictions).
     """
     if roar_sign not in VALID_ROAR_SIGNS:
         raise ValueError(
@@ -100,8 +107,8 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
 
     roar_dir = output_dir(model_path, roar_sign, roar_percent, roar_invert, roar_map, activation_rank)
     sign_description = _SIGN_DESCRIPTIONS[roar_sign]
-    map_description = ('saliency maps' if roar_map == 'saliency'
-                       else f'activation maps (RFAM rank {activation_rank})')
+    map_description = {'saliency': 'saliency maps', 'occlusion': 'occlusion maps'}.get(
+        roar_map, f'activation maps (RFAM rank {activation_rank})')
     if roar_invert:
         print(f'Keeping ONLY the top {roar_percent:g}% {sign_description} pixels '
               f'by {map_description} and removing everything else...')
@@ -109,16 +116,35 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
         print(f'Removing top {roar_percent:g}% {sign_description} pixels '
               f'based on {map_description}...')
 
+    priors = {'train': None, 'dev': None, 'test': None}
+    prior_summary = None
+    if roar_sign == 'class-prior':
+        if predicted_labels is None:
+            raise ValueError("roar_sign='class-prior' needs the base model's predicted labels.")
+        predicted = {k: np.asarray(v).reshape(-1) for k, v in predicted_labels.items()}
+        class_priors = class_prior_maps(ranking_train, predicted['train'], roar_percentile)
+        uniform = np.ones(np.asarray(ranking_train).shape[1:], dtype='float32')
+        # A class the base model never predicted on the training set has no prior; its
+        # images fall back to a uniform draw (= random-control), counted in roar_config.
+        priors = {k: [class_priors.get(int(c), uniform) for c in predicted[k]] for k in priors}
+        os.makedirs(roar_dir, exist_ok=True)
+        np.save(f'{roar_dir}/class_priors.npy', np.stack([class_priors[c] for c in sorted(class_priors)]))
+        prior_summary = {
+            'classes': sorted(class_priors),
+            'train_images_per_class': {str(c): int((predicted['train'] == c).sum()) for c in sorted(class_priors)},
+            'images_without_prior': {k: int(sum(int(c) not in class_priors for c in predicted[k])) for k in priors},
+        }
+
     exclusion_masks = np.zeros_like(images, dtype='uint8')
     exclusion_masks[indices_train] = build_high_saliency_exclusion_masks(
         images[indices_train], ranking_train, percentile=roar_percentile,
-        sign=roar_sign, invert=roar_invert, seed=random_seed)
+        sign=roar_sign, invert=roar_invert, seed=random_seed, priors=priors['train'])
     exclusion_masks[indices_dev] = build_high_saliency_exclusion_masks(
         images[indices_dev], ranking_dev, percentile=roar_percentile,
-        sign=roar_sign, invert=roar_invert, seed=random_seed)
+        sign=roar_sign, invert=roar_invert, seed=random_seed, priors=priors['dev'])
     test_exclusion_masks = build_high_saliency_exclusion_masks(
         test_images, ranking_test, percentile=roar_percentile,
-        sign=roar_sign, invert=roar_invert, seed=random_seed)
+        sign=roar_sign, invert=roar_invert, seed=random_seed, priors=priors['test'])
     images_modified = images.copy()
     images_modified[exclusion_masks == 1] = 0
     test_images_modified = test_images.copy()
@@ -186,6 +212,7 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
             'train_dev_pixels_removed': int(exclusion_masks.sum()),
             'test_pixels_removed': int(test_exclusion_masks.sum()),
             'test_pixels_total': int(test_exclusion_masks.size),
+            'class_prior': prior_summary,
         }, f, indent=2)
     np.save(f'{roar_dir}/train_dev_exclusion_masks.npy', exclusion_masks)
     np.save(f'{roar_dir}/test_exclusion_masks.npy', test_exclusion_masks)

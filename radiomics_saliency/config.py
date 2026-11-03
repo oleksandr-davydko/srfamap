@@ -169,3 +169,21 @@ warmup_epochs = 0
 # Epoch inside the warm-up whose model is kept as a candidate checkpoint regardless of its
 # dev score; later epochs must beat it (0 = none). See ModelTrainer.train_model.
 snapshot_epoch = 0
+
+# Adam learning rate of every training (base model and KAR/ROAR retrains). 1e-4 was the
+# hard-coded value until 2026-10-20; --learning-rate tests smaller ones (liver KAR runs whose
+# dev predictions lock in within ~20 epochs).
+learning_rate = 1e-4
+
+# Grey levels the tissue intensities are quantised to before any texture computation
+# (radiomics_saliency/preprocessing.py; review weakness 5, 2026-10-27). 256 = the raw 8-bit
+# levels every existing result tree used. Features, weights and maps of another value are
+# a different run: the value is stamped into feature_version.json and checked on reuse.
+grey_levels = 256
+
+# Zone-size columns of the classifier's GLSZM; larger zones are clipped into the last one.
+# 0 = the image width, the value every existing result tree used (GLRLM keeps the image
+# width either way: a horizontal run cannot be longer). On BloodMNIST 64x64 the width clips
+# zones in 90% of images (~9% of pixels); the largest zone over all 17,092 images is 1,830
+# px (2026-10-31), so --glszm-max-size 1830 clips none. Stamped and checked like grey_levels.
+glszm_max_size = 0

@@ -6,12 +6,14 @@ layers) lives in ``radiomics_saliency/feature_extraction.py`` and is invoked by
 only the fixed configuration list every other step is handed, moved verbatim out of
 ``experiment.py``.
 """
+from radiomics_saliency import config
 
 
 def build_extraction_parameters(image_max_width: int):
     """The 14 GLCM/GLRLM/GLSZM/GLDM/NGTDM configurations used throughout the pipeline.
 
-    ``image_max_width`` only affects the GLSZM ``max_size`` entry. Alpha/delta/distance
+    ``image_max_width`` only affects the GLSZM ``max_size`` entry, and only while
+    ``config.glszm_max_size`` is 0 (--glszm-max-size sets it). Alpha/delta/distance
     values are fixed here rather than CLI-configurable; the CLI's ``-a/-dl/-z`` flags are
     accepted for backward compatibility but unused (see statistical_radiomics_saliency_maps.py).
     """
@@ -22,7 +24,7 @@ def build_extraction_parameters(image_max_width: int):
         ('glcm', {'angle': 90, 'distance': 1, 'omit_zeros': True}),
         ('glcm', {'angle': 135, 'distance': 1, 'omit_zeros': True}),
         ('glrlm', {'omit_zeros': True}),
-        ('glszm', {'omit_zeros': True, 'max_size': image_max_width}),
+        ('glszm', {'omit_zeros': True, 'max_size': config.glszm_max_size or image_max_width}),
         ('gldm', {'alpha': 1, 'delta': 3, 'omit_zeros': True}),
         ('gldm', {'alpha': 1, 'delta': 5, 'omit_zeros': True}),
         ('gldm', {'alpha': 2, 'delta': 3, 'omit_zeros': True}),

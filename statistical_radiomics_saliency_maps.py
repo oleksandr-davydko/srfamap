@@ -13,6 +13,7 @@ from sklearn.model_selection import train_test_split
 from data.datasets import (heldout_is_drawn, load_dataset_with_heldout_test,
                            official_train_size, subsample_loaded_dataset)
 from radiomics_saliency import config
+from radiomics_saliency.preprocessing import quantise_grey_levels
 from radiomics_saliency.engines import rfam_engine
 from radiomics_saliency.experiment import run_experiment
 from radiomics_saliency.pipeline.driver import run_single_step
@@ -99,6 +100,10 @@ if __name__ == '__main__':
                              "ovr_margin (predicted vs rest), or logit (raw class logit).")
     parser.add_argument('--eg-samples', type=int, default=1,
                         help='Number of Expected-Gradients baselines averaged per attribution.')
+    parser.add_argument('--eg-baseline-offset', type=int, default=0,
+                        help='Index in the EG baseline pool of the first reference used (default 0 '
+                             '= the first pool image, as every reported map). Maps made at another '
+                             'offset are a different run and are stamped as such.')
     parser.add_argument('--eg-baseline-pool', type=int, default=64,
                         help='Number of training images sampled to form the EG baseline pool.')
     parser.add_argument('--eg-baseline-chunk', type=int, default=4,
@@ -119,7 +124,7 @@ if __name__ == '__main__':
     parser.add_argument('--skip-roar', action='store_true',
                         help='Skip the ROAR (remove-top-saliency-pixels-and-retrain) step.')
     parser.add_argument('--roar-sign', type=str, default='postop',
-                        choices=['postop', 'random-control', 'least-attributed', 'both'],
+                        choices=['postop', 'random-control', 'least-attributed', 'both', 'class-prior'],
                         help="Which pixels the ROAR/KAR selection targets: postop (top "
                              "share of the positives, default -- the primary strategy), "
                              "random-control (size-matched random tissue draw, the "
@@ -127,14 +132,16 @@ if __name__ == '__main__':
                              "bottom-ranked tissue pixels, same count as postop), or both "
                              "(union of postop and its negative-side counterpart -- keeps "
                              "roughly twice the pixels, NOT count-matched with the other "
-                             "three). Earlier exploratory modes (abs, positive, negative, "
+                             "three), or class-prior (class-conditional null: random tissue "
+                             "pixels, same count as postop, drawn from the predicted class's "
+                             "average postop mask over the training set). Earlier exploratory modes (abs, positive, negative, "
                              "posplusneg, random-nonpositive, random-unattributed, "
                              "positive-minus-top) were never part of a reported result and "
                              "have been removed; see Radiomics-ROAR-Methodology.md section "
                              "4. Every sign writes to its own retrained_<sign>_p<percent>/ "
                              "directory.")
     parser.add_argument('--roar-map', type=str, default='saliency',
-                        choices=['saliency', 'activation'],
+                        choices=['saliency', 'activation', 'occlusion'],
                         help='Which explanation the ROAR selection ranks: saliency (the '
                              'Integrated-Gradients attribution maps, default) or activation '
                              '(the radiomic feature activation maps, RFAM). Everything else '
@@ -145,11 +152,16 @@ if __name__ == '__main__':
                              'non-negative for most features: the negative-side half of '
                              '"both" (internally, negtop) selects nothing, so both '
                              'degenerates to postop.')
-    parser.add_argument('--activation-rank', type=int, default=1, choices=[1, 2, 3],
-                        help='With --roar-map activation, which of the top-3 attributed '
-                             "features' activation maps to rank on (1 = the single most "
-                             'attributed feature, default). Caches always hold all three, so '
-                             'switching rank costs no recomputation.')
+    parser.add_argument('--activation-rank', type=rfam_engine.parse_activation_rank, default=1,
+                        metavar='{1,2,3,neg,zero}',
+                        help='With --roar-map activation, which feature\'s activation map to '
+                             'rank on: 1-3 = the top-3 attributed features (1 = the single most '
+                             'attributed, default; caches always hold all three, so switching '
+                             'rank costs no recomputation), or a control feature: neg = the most '
+                             'negatively attributed, zero = the least valuable (smallest '
+                             '|attribution|); both controls are built together. With --step '
+                             'metrics, neg/zero computes the metrics of that control map only '
+                             '(faithfulness_<variant>_<control>.csv).')
     parser.add_argument('--activation-method', choices=['sliding', 'vuong'], default=None,
                         help="How RFAM local features are taken (config.activation_method, "
                              "default 'sliding'). sliding: a value for every ROI pixel from the "
@@ -185,6 +197,15 @@ if __name__ == '__main__':
     parser.add_argument('--vuong-min-roi-fraction', type=float, default=None,
                         help='Vuong patches with a smaller share of ROI pixels are dropped '
                              '(config.vuong_min_roi_fraction, default 1/3 = the paper\'s 9 of 27).')
+    parser.add_argument('--occlusion-patch', type=int, default=0,
+                        help='Occlusion maps (--step occlusion, --roar-map occlusion): side of '
+                             'the square patch removed from the texture computation; 0 = 1/8 '
+                             'of the image side.')
+    parser.add_argument('--occlusion-stride', type=int, default=0,
+                        help='Occlusion maps: step between patch positions; 0 = half the patch.')
+    parser.add_argument('--occlusion-workers', type=int, default=8,
+                        help='Occlusion maps: CPU processes computing the texture matrices of '
+                             'the occluded images.')
     parser.add_argument('--regenerate-saliency', action='store_true',
                         help='Recompute the train/dev/test saliency maps even when cached maps '
                              'exist, overwriting them. For changes to the attribution path '
@@ -211,6 +232,17 @@ if __name__ == '__main__':
                         help='Epochs to train before checkpoint selection and early-stopping '
                              'patience begin (default 0 = original behaviour). See '
                              'config.warmup_epochs.')
+    parser.add_argument('--learning-rate', type=float, default=1e-4,
+                        help='Adam learning rate of every training this invocation runs '
+                             '(default 1e-4, the original value). See config.learning_rate.')
+    parser.add_argument('--grey-levels', type=int, default=256,
+                        help='Quantise tissue intensities 1..255 to 1..N equal-width levels '
+                             'before every texture computation (default 256 = raw 8-bit, '
+                             'unchanged). See config.grey_levels.')
+    parser.add_argument('--glszm-max-size', type=int, default=0,
+                        help='Zone-size columns of the classifier GLSZM; larger zones are '
+                             'clipped into the last one (default 0 = the image width, the '
+                             'original). See config.glszm_max_size.')
     parser.add_argument('--snapshot-epoch', type=int, default=0,
                         help='Epoch inside the warm-up whose model is kept as a candidate '
                              'checkpoint whatever its dev score; later epochs must beat it '
@@ -243,7 +275,7 @@ if __name__ == '__main__':
                         help='Skip activation map generation, visualization, and faithfulness '
                              'metric computation.')
     parser.add_argument('--step', type=str, default=None,
-                        choices=['features', 'train', 'saliency', 'rfam', 'metrics', 'roar', 'kar'],
+                        choices=['features', 'train', 'predict', 'saliency', 'occlusion', 'rfam', 'metrics', 'roar', 'kar'],
                         help='Run only this pipeline step against an existing --resultdir '
                              'model_path instead of the full pipeline, loading whatever that '
                              'step needs from cache (an existing base model for every step '
@@ -265,6 +297,11 @@ if __name__ == '__main__':
     config.selection_criterion = args.select_on
     config.class_weighting = args.class_weights
     config.warmup_epochs = args.warmup_epochs
+    config.learning_rate = args.learning_rate
+    config.grey_levels = args.grey_levels
+    if args.glszm_max_size < 0:
+        raise ValueError(f'--glszm-max-size must be >= 0; got {args.glszm_max_size}.')
+    config.glszm_max_size = args.glszm_max_size
     config.snapshot_epoch = args.snapshot_epoch
     if args.pool_splits and args.official_splits:
         raise ValueError('--pool-splits and --official-splits are mutually exclusive: '
@@ -300,6 +337,10 @@ if __name__ == '__main__':
                   f'train_dev={train_dev_images.shape[0]} '
                   f'test={heldout_test_images.shape[0]} '
                   f'train_dev per class={counts.tolist()}')
+        if config.grey_levels != 256:
+            train_dev_images = quantise_grey_levels(train_dev_images, config.grey_levels)
+            heldout_test_images = quantise_grey_levels(heldout_test_images, config.grey_levels)
+            print(f'grey levels quantised to {config.grey_levels}')
         print(f'heldout_seed={heldout_seed}')
         print(train_dev_images.shape)
         print(train_dev_labels.shape)
@@ -370,12 +411,16 @@ if __name__ == '__main__':
             attribution_mode=args.attribution_mode,
             ig_baseline=args.ig_baseline,
             eg_samples=args.eg_samples,
+            eg_baseline_offset=args.eg_baseline_offset,
             eg_baseline_pool=args.eg_baseline_pool,
             eg_baseline_chunk=args.eg_baseline_chunk,
             completeness_sample=args.completeness_sample,
             profile_saliency=args.profile_saliency,
             run_saliency=not args.skip_saliency_generation,
             regenerate_saliency=args.regenerate_saliency,
+            occlusion_patch=args.occlusion_patch,
+            occlusion_stride=args.occlusion_stride,
+            occlusion_workers=args.occlusion_workers,
             run_roar=not args.skip_roar,
             roar_sign=args.roar_sign,
             roar_map=args.roar_map,

@@ -82,16 +82,21 @@ class PackedIntegratedGradients:
         return (weights * gradients).sum(dim=0) * delta
 
 
-def saliency_settings(n_steps, attribution_mode, eg_samples):
+def saliency_settings(n_steps, attribution_mode, eg_samples, eg_baseline_offset=0):
     """Everything a cached saliency map depends on besides the model and the images; kept
     next to each map (maps/<split>_saliency_raw_meta.json) so a cache made under other
     settings -- in particular every map from before the NGTDM presence gate and packed IG
-    of 2026-10-04, which has no meta file -- is refused instead of silently reused."""
-    return {'ig_rule': config.ig_rule,
-            'ig_packed_power': int(config.ig_packed_power) if config.ig_rule == 'packed' else None,
-            'ngtdm_presence_tau': float(ngtdm.PRESENCE_TAU),
-            'n_steps': int(n_steps), 'attribution_mode': attribution_mode,
-            'eg_samples': int(eg_samples)}
+    of 2026-10-04, which has no meta file -- is refused instead of silently reused.
+    ``eg_baseline_offset`` is recorded only when it is not 0, so every map made before the
+    option existed (all at offset 0) keeps its meta valid."""
+    settings = {'ig_rule': config.ig_rule,
+                'ig_packed_power': int(config.ig_packed_power) if config.ig_rule == 'packed' else None,
+                'ngtdm_presence_tau': float(ngtdm.PRESENCE_TAU),
+                'n_steps': int(n_steps), 'attribution_mode': attribution_mode,
+                'eg_samples': int(eg_samples)}
+    if int(eg_baseline_offset):
+        settings['eg_baseline_offset'] = int(eg_baseline_offset)
+    return settings
 
 
 def saliency_meta_path(cache_path: str) -> str:
@@ -114,6 +119,9 @@ def check_saliency_cache(cache_path: str, expected: dict = None):
     keys = expected.keys() if expected is not None else ('ig_rule', 'ig_packed_power', 'ngtdm_presence_tau')
     current = expected if expected is not None else saliency_settings(0, None, 0)
     mismatched = {k: (found.get(k), current[k]) for k in keys if found.get(k) != current[k]}
+    # absent = offset 0 on both sides, so a map made at another reference is never reused
+    if expected is not None and found.get('eg_baseline_offset', 0) != expected.get('eg_baseline_offset', 0):
+        mismatched['eg_baseline_offset'] = (found.get('eg_baseline_offset', 0), expected.get('eg_baseline_offset', 0))
     if mismatched:
         raise RuntimeError(f'{cache_path} was made under other saliency settings '
                            f'(found, current): {mismatched}. Regenerate it.')
@@ -122,7 +130,7 @@ def check_saliency_cache(cache_path: str, expected: dict = None):
 class SaliencyMapGenerator:
     def __init__(self, model: torch.nn.Module, explanation_wrapper, feature_configs, device, mean, std,
                  attribution_mode: str = 'pairwise', eg_samples: int = 24, n_steps: int = 32,
-                 eg_baseline_chunk: int = 4):
+                 eg_baseline_chunk: int = 4, eg_baseline_offset: int = 0):
         self.model = model
         self.device = device
         self.radiomics_features_extractor = RadiomicsFeatureExtractor()
@@ -141,6 +149,9 @@ class SaliencyMapGenerator:
         # over a pool of real training matrices) instead of the degenerate zero matrix.
         self.attribution_mode = attribution_mode
         self.eg_samples = eg_samples
+        # First pool baseline used (review weakness 4, 2026-10-27): 0 = the first pool image,
+        # as every reported map; other values test how much the map depends on the reference.
+        self.eg_baseline_offset = int(eg_baseline_offset)
         self.default_n_steps = n_steps
         # Number of EG baselines whose Integrated Gradients are computed in a single
         # batched captum call. Larger values trade GPU memory for throughput; 1 falls
@@ -202,8 +213,11 @@ class SaliencyMapGenerator:
         # Deterministic fixed reference set (the pool was already a seeded random
         # sample). Keeping it fixed makes attributions reproducible and avoids
         # injecting sampling noise into the relativeInputStability metric.
-        k = min(k, self.baseline_pool.shape[0])
-        return torch.arange(k, device=self.baseline_pool.device)
+        start = self.eg_baseline_offset
+        if start + k > self.baseline_pool.shape[0]:
+            raise ValueError(f'baseline offset {start} + {k} sample(s) exceeds the pool of '
+                             f'{self.baseline_pool.shape[0]}')
+        return torch.arange(start, start + k, device=self.baseline_pool.device)
 
     def _attribute_with_baselines(self, inputs, n_steps, baseline_indices):
         """Expected Gradients: average IG over the given pool baselines (targets
@@ -419,7 +433,9 @@ class SaliencyMapGenerator:
                             image=prepared_image,
                             attributions=prepare_radiomics_rs_attributions(
                                 attributions_matrix[local_index].detach().cpu().numpy()))
-                        att = att / (np.max(att) + sys.float_info.epsilon)
+                        # scale by the largest magnitude: dividing by max(att) flips the sign of a
+                        # map whose values are all negative and inflates its negative part
+                        att = att / (np.max(np.abs(att)) + sys.float_info.epsilon)
                         result.append(att)
                     except Exception as e:
                         print(
@@ -447,7 +463,10 @@ class SaliencyMapGenerator:
           print(e)
           return np.zeros_like(image).astype('float32')
 
-    def generate_activation_map(self, image: np.ndarray, image_global_features, medians, target: int, top_features: int = 1):
+    def generate_activation_map(self, image: np.ndarray, image_global_features, medians, target: int,
+                                top_features: int = 1, selections=None):
+        """RFAMs of the features ``selections`` picks from this image's feature IG (see
+        ``select_feature_indices``); by default the top ``top_features`` ranks, in order."""
         assert len(image.shape) == 2
         mask = (image > 0).astype('uint8')
         if np.unique(mask).shape[0] == 1:
@@ -458,7 +477,9 @@ class SaliencyMapGenerator:
             target=[target],
             n_steps=5)
         self._record_time('activation_ig_seconds', activation_ig_started_at)
-        feature_indices = torch.argsort(feature_attr, descending=True).cpu().detach().numpy()[0][:top_features]
+        if selections is None:
+            selections = range(1, top_features + 1)
+        feature_indices = select_feature_indices(feature_attr, selections)
         feature_table = global_feature_table(self.feature_configs)
         sitk_image = sitk.GetImageFromArray(image)
         sitk_mask = sitk.GetImageFromArray(mask)
@@ -590,6 +611,35 @@ def rounded_gaussian_noise(arr, indices, sigma, **kwargs):
     return np.where(arr > 0, np.clip(arr + noise, 1, 255), arr)
 
 
+FEATURE_SELECTIONS = ('neg', 'zero')
+
+
+def select_feature_indices(feature_attr, selections):
+    """Global-feature indices an RFAM is built from, one per entry of ``selections``, from
+    one image's feature attribution ``feature_attr`` (shape (1, F)):
+
+        r (int)  rank r of the descending attribution order (1 = most positive)
+        'neg'    the most negatively attributed feature
+        'zero'   the least valuable one: smallest |attribution|
+
+    The ranks use exactly the argsort the maps of ranks 1-3 were always built with. Ties
+    are not broken on purpose: on split 0 of four datasets no image had two features at
+    the same |attribution| (no exact zeros at all), and argmin takes the first index."""
+    attr = feature_attr.detach()
+    order = None
+    indices = []
+    for selection in selections:
+        if selection == 'neg':
+            indices.append(int(torch.argmin(attr[0])))
+        elif selection == 'zero':
+            indices.append(int(torch.argmin(attr[0].abs())))
+        else:
+            if order is None:
+                order = torch.argsort(attr, descending=True).cpu().numpy()[0]
+            indices.append(int(order[int(selection) - 1]))
+    return indices
+
+
 def global_feature_table(feature_configs):
     """(method, feature name, config settings) of every index of the classifier's global
     feature vector: config k's high-order features, in layer order, after config k-1's.
@@ -672,7 +722,8 @@ def generate_and_cache_saliency_maps(images, predicted_labels, saliency_map_gene
     batch_size = max(1, int(kwargs.get('saliency_batch_size', 4)))
     n_steps = int(kwargs.get('saliency_n_steps', 32))
     settings = saliency_settings(n_steps, saliency_map_generator.attribution_mode,
-                                 saliency_map_generator.eg_samples)
+                                 saliency_map_generator.eg_samples,
+                                 getattr(saliency_map_generator, 'eg_baseline_offset', 0))
     # --regenerate-saliency ignores an existing cache and overwrites it, e.g. after a fix
     # to the attribution path that leaves the base model valid. A cache made under other
     # settings (saliency_meta.json) is refused rather than reused.

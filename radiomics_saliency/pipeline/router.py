@@ -5,7 +5,7 @@ This is the ONLY place that knows the string-name-to-function mapping, so
 ``pipeline.driver.run_pipeline`` (the full-pipeline composition) both go through it
 rather than each hand-rolling their own if/elif chain.
 """
-from radiomics_saliency.steps import features, kar, metrics, rfam, roar, saliency, train
+from radiomics_saliency.steps import features, kar, metrics, occlusion, rfam, roar, saliency, train
 from radiomics_saliency.timing import timed
 
 STEP_REGISTRY = {
@@ -16,6 +16,7 @@ STEP_REGISTRY = {
     'metrics': metrics.run,
     'roar': roar.run,
     'kar': kar.run,
+    'occlusion': occlusion.run,
 }
 
 

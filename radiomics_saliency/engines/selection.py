@@ -44,7 +44,27 @@ def _select_top_count(candidate_index, ranking_values, count, shape):
     return selected.reshape(shape)
 
 
-def _saliency_selection_mask(saliency_map, percentile=90, sign='postop', image=None, rng=None):
+def class_prior_maps(maps, predicted_labels, percentile):
+    """Per predicted class, the share of training images whose 'postop' selection at this
+    share contains each pixel: the class-specific spatial prior of the 'class-prior' control.
+
+    Built from the training images only and applied to train, dev and test alike, by each
+    image's predicted class -- the same class the SRFAMap of that image was explained for.
+    """
+    maps = np.asarray(maps)
+    predicted_labels = np.asarray(predicted_labels).reshape(-1)
+    priors = {}
+    for c in np.unique(predicted_labels):
+        members = np.flatnonzero(predicted_labels == c)
+        total = np.zeros(maps.shape[1:], dtype='float64')
+        for i in members:
+            total += _saliency_selection_mask(maps[i], percentile, 'postop')
+        priors[int(c)] = (total / len(members)).astype('float32')
+    return priors
+
+
+def _saliency_selection_mask(saliency_map, percentile=90, sign='postop', image=None, rng=None,
+                             prior=None):
     """
     Build a boolean mask selecting the most-attributed pixels of a single explanation map.
 
@@ -83,6 +103,11 @@ def _saliency_selection_mask(saliency_map, percentile=90, sign='postop', image=N
             'least-attributed' - the tissue pixels with the smallest |attribution|,
                          same count as 'postop'. The deterministic bottom of the map's
                          own ranking; see the branch below for detail.
+            'class-prior' - a class-conditional null (2026-10-16): random tissue pixels,
+                         same count as 'postop', drawn with probability proportional to
+                         ``prior`` -- the average 'postop' mask of the image's predicted
+                         class over the training set (class_prior_maps). It knows the
+                         class, as the SRFAMap does, but nothing about this image.
 
     Returns:
         Boolean mask with True at the selected pixels
@@ -139,6 +164,23 @@ def _saliency_selection_mask(saliency_map, percentile=90, sign='postop', image=N
         selected[chosen] = True
         return selected.reshape(saliency_map.shape)
 
+    if sign == 'class-prior':
+        if image is None or rng is None or prior is None:
+            raise ValueError("sign='class-prior' needs the image, an rng and the class "
+                             "prior; the mask builders supply them.")
+        pool = np.flatnonzero(np.asarray(image) > 0)
+        positive_count = int((valid & (saliency_map > 0)).sum())
+        count = max(0, min(_share_count(positive_count, percentile), pool.size))
+        if count == 0:
+            return np.zeros(saliency_map.shape, dtype=bool)
+        # Every tissue pixel keeps a tiny weight, so a draw larger than the prior's support
+        # fills up uniformly instead of failing.
+        weights = np.asarray(prior, dtype='float64').reshape(-1)[pool] + 1e-9
+        chosen = rng.choice(pool, size=count, replace=False, p=weights / weights.sum())
+        selected = np.zeros(saliency_map.size, dtype=bool)
+        selected[chosen] = True
+        return selected.reshape(saliency_map.shape)
+
     if sign == 'postop':
         # Top share of the POSITIVES, ranked among positives only, taken as an exact
         # count so the selection is tie-proof and matches the controls exactly.
@@ -166,7 +208,7 @@ def _saliency_selection_mask(saliency_map, percentile=90, sign='postop', image=N
 
     raise ValueError(
         f"Unknown saliency sign '{sign}'; expected 'postop', 'negtop' (internal, used by "
-        f"'both'), 'both', 'random-control' or 'least-attributed'.")
+        f"'both'), 'both', 'random-control', 'least-attributed' or 'class-prior'.")
 
 
 def remove_high_saliency_pixels(images, saliency_maps, percentile=90, sign='postop', seed=0):
@@ -193,7 +235,7 @@ def remove_high_saliency_pixels(images, saliency_maps, percentile=90, sign='post
 
 
 def build_high_saliency_exclusion_masks(images, saliency_maps, percentile=90, sign='postop',
-                                       invert=False, seed=0):
+                                       invert=False, seed=0, priors=None):
     """Mask of pixels to remove.
 
     ``saliency_maps`` is any ``(N, H, W)`` explanation array -- Integrated-Gradients
@@ -205,6 +247,8 @@ def build_high_saliency_exclusion_masks(images, saliency_maps, percentile=90, si
     removed, i.e. keep-and-retrain -- so ``sign='positive', percentile=0, invert=True``
     keeps only strictly positive pixels and discards negatives and zero-attribution
     background alike.
+
+    ``priors`` (sign='class-prior' only): one (H, W) prior per image, see class_prior_maps.
     """
     exclusion_masks = np.zeros_like(images, dtype='uint8')
     for idx, saliency_map in enumerate(saliency_maps):
@@ -213,6 +257,7 @@ def build_high_saliency_exclusion_masks(images, saliency_maps, percentile=90, si
         # every image still gets an independent draw.
         selected = _saliency_selection_mask(
             saliency_map, percentile, sign, image=images[idx],
-            rng=np.random.default_rng([seed, idx]))
+            rng=np.random.default_rng([seed, idx]),
+            prior=None if priors is None else priors[idx])
         exclusion_masks[idx][~selected if invert else selected] = 1
     return exclusion_masks

@@ -165,16 +165,28 @@ def official_train_size(dataset_name: str):
     if dataset_name == 'medmnist_pneumonia':
         return len(PneumoniaMNIST(split="train", size=64, download=True).labels)
     if dataset_name == 'medmnist_derma':
-        return len(OrganSMNIST(split="train", size=64, download=True).labels)
+        return len(DermaMNIST(split="train", size=64, download=True).labels)
     if dataset_name in ('raw_blood_cells', 'medmnist_blood'):
         return len(BloodMNIST(split="train", size=64, download=True).labels)
     return None
 
 
+# Shortcut sanity-test variants of liver_fatty_masked (see plant_shortcut):
+# name -> (glyph set, marks: label -> glyph planted on it; None = each label its own glyph).
+SHORTCUT_DATASETS = {
+    'liver_fatty_masked_shortcut': ('4', None),
+    'liver_fatty_masked_shortcut7': ('7', None),
+    'liver_fatty_masked_shortcut10': ('10', None),
+    'liver_fatty_masked_shortcut10thick': ('10thick', None),
+    'liver_fatty_masked_shortcut16': ('16', None),
+    # 2026-11-02: "1" on fatty images only, healthy images unmarked
+    'liver_fatty_masked_shortcut16fatty1': ('16', {1: 0}),
+}
+
 # Datasets whose held-out test set is drawn by build_single_heldout_test_set, so that
 # heldout_seed changes it. Every other dataset ships its own test split and ignores it.
 _DRAWN_HELDOUT = ('tuberculosis', 'raw_tuberculosis', 'liver_fatty', 'liver_fatty_masked',
-                  'kermany_pneumonia')
+                  *SHORTCUT_DATASETS, 'kermany_pneumonia', 'medmnist_derma_binary')
 
 
 def heldout_is_drawn(dataset_name: str, pool_splits: bool = False) -> bool:
@@ -217,6 +229,12 @@ def _load_dataset_with_shipped_test(dataset_name: str, data_path: str,
         images, labels, groups = load_liver_masked(data_path)
         return build_single_heldout_test_set(images, labels, random_state=heldout_seed,
                                              groups=groups)
+    elif dataset_name in SHORTCUT_DATASETS:
+        images, labels, groups = load_liver_masked(data_path)
+        glyph, marks = SHORTCUT_DATASETS[dataset_name]
+        images, _ = plant_shortcut(images, labels, glyph=glyph, marks=marks)
+        return build_single_heldout_test_set(images, labels, random_state=heldout_seed,
+                                             groups=groups)
     elif dataset_name == 'kermany_pneumonia':
         images, labels, groups = load_kermany_pneumonia(data_path)
         return build_single_heldout_test_set(images, labels, random_state=heldout_seed,
@@ -225,6 +243,9 @@ def _load_dataset_with_shipped_test(dataset_name: str, data_path: str,
         images, labels, test_images, test_labels = load_medmnist_pneumonia()
         return (images, labels, test_images, test_labels,
                 np.arange(test_images.shape[0]), None)
+    elif dataset_name == 'medmnist_derma_binary':
+        images, labels = load_medmnist_derma_binary()
+        return build_single_heldout_test_set(images, labels, random_state=heldout_seed)
     elif dataset_name == 'medmnist_derma':
         images, labels, test_images, test_labels = load_medmnist_derma()
         return (images, labels, test_images, test_labels,
@@ -285,6 +306,136 @@ def load_liver_masked(data_path: str):
     return images, labels, groups
 
 
+# Label-revealing glyphs for the shortcut sanity test: "1" on healthy (label 0), "2" on
+# fatty (label 1). Within a set both fill the same square box with the same number of lit
+# pixels, so the two differ only in shape, not in area or first-order intensity.
+# '4' (4x4, 9 lit pixels): the first test, 2026-11-01 -- too small to move the classifier's
+# region-wide features (the split-0 model ignored it). '7' (16) and '10' (24): retries; the
+# '10' model reached test MCC 0.73 only. '10thick' (10x10, 2-pixel strokes, 43) was not run;
+# '16' (16x16, 2-pixel strokes, 72) is the 8x8 pair below scaled up 2x.
+SHORTCUT_GLYPHS = {
+    '4': {0: ['.##.',
+            '#.#.',
+            '..#.',
+            '####'],
+        1: ['.##.',
+            '#..#',
+            '..#.',
+            '####']},
+    '7': {0: ['...#...',
+            '..##...',
+            '.#.#...',
+            '#..#...',
+            '...#...',
+            '...#...',
+            '#######'],
+        1: ['..###..',
+            '.#...#.',
+            '.....#.',
+            '....#..',
+            '...#...',
+            '..#....',
+            '#######']},
+    '10': {0: ['.....#....',
+             '....##....',
+             '...#.#....',
+             '..#..#....',
+             '.#...#....',
+             '#....#....',
+             '.....#....',
+             '.....#....',
+             '.....#....',
+             '##########'],
+         1: ['...####...',
+             '..#....#..',
+             '........#.',
+             '........#.',
+             '.......#..',
+             '......#...',
+             '.....#....',
+             '...##.....',
+             '.#........',
+             '##########']},
+    '10thick': {0: ['....##....',
+                    '...###....',
+                    '..####....',
+                    '.##.##....',
+                    '##..##....',
+                    '....##....',
+                    '....##....',
+                    '....##....',
+                    '##########',
+                    '##########'],
+                1: ['..######..',
+                    '.##....##.',
+                    '.......##.',
+                    '......##..',
+                    '.....##...',
+                    '....##....',
+                    '...##.....',
+                    '###.......',
+                    '##########',
+                    '##########']},
+}
+_GLYPHS_8 = {0: ['...#....',
+                 '..##....',
+                 '.#.#....',
+                 '#..#....',
+                 '...#....',
+                 '...#....',
+                 '...#....',
+                 '########'],
+             1: ['..###...',
+                 '.#...#..',
+                 '.....#..',
+                 '....#...',
+                 '...#....',
+                 '..#.....',
+                 '.#......',
+                 '########']}
+SHORTCUT_GLYPHS = {name: {label: np.array([[ch == '#' for ch in row] for row in rows])
+                          for label, rows in glyphs.items()}
+                   for name, glyphs in SHORTCUT_GLYPHS.items()}
+SHORTCUT_GLYPHS['16'] = {label: np.kron(np.array([[ch == '#' for ch in row] for row in rows]),
+                                        np.ones((2, 2), dtype=bool))
+                         for label, rows in _GLYPHS_8.items()}
+SHORTCUT_VALUE = 233     # above every liver_masked pixel (max 203), so it marks the glyph alone
+
+
+def plant_shortcut(images: np.ndarray, labels: np.ndarray, glyph: str = '4', seed: int = 0,
+                   marks: dict = None):
+    """Stamp each image's class glyph (set SHORTCUT_GLYPHS[glyph]) at a random window of the
+    glyph's size lying wholly on non-zero pixels.
+
+    ``marks`` maps a label to the glyph planted on its images (labels not in it stay
+    unmarked); the default plants each label's own glyph. A window is drawn for every image
+    either way, so marked images get the same position whatever ``marks`` is.
+
+    Only the glyph's lit pixels are set to SHORTCUT_VALUE; the other pixels of the window
+    keep their texture. Positions are drawn once per image with a fixed seed, before any
+    split, so an image carries the same stamp in every split and condition. Returns the
+    stamped copy and the (row, col) of each window's top-left corner.
+    """
+    glyphs = SHORTCUT_GLYPHS[glyph]
+    size = glyphs[0].shape[0]
+    marks = {label: label for label in glyphs} if marks is None else marks
+    images = images.copy()
+    rng = np.random.default_rng(seed)
+    corners = np.zeros((images.shape[0], 2), dtype=np.int64)
+    for i, (image, label) in enumerate(zip(images, labels.reshape(-1))):
+        # windows whose pixels are all non-zero, via a 2-D prefix sum of the zero map
+        zero = np.pad((image == 0).astype(np.int64), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        zeros_in_window = (zero[size:, size:] - zero[:-size, size:]
+                           - zero[size:, :-size] + zero[:-size, :-size])
+        rows, cols = np.nonzero(zeros_in_window == 0)
+        k = rng.integers(rows.size)
+        r, c = rows[k], cols[k]
+        if int(label) in marks:
+            image[r:r + size, c:c + size][glyphs[marks[int(label)]]] = SHORTCUT_VALUE
+        corners[i] = r, c
+    return images, corners
+
+
 def load_kermany_pneumonia(data_path: str):
     """Balanced one-image-per-patient pneumonia set rebuilt from the Kermany source.
 
@@ -333,19 +484,49 @@ def load_medmnist_pneumonia():
     return images, labels, test_images, test_labels
 
 def load_medmnist_derma():
-    train_dataset = OrganSMNIST(split="train", size=64, download=True)
-    val_dataset = OrganSMNIST(split="val", size=64, download=True)
-    test_dataset = OrganSMNIST(split="test", size=64, download=True)
+    # Until 2026-10-20 this loaded OrganSMNIST (abdominal CT organs, 11 classes) by mistake,
+    # so every earlier 'medmnist_derma' result is an OrganSMNIST result. DermaMNIST is RGB:
+    # converted to grayscale like BloodMNIST.
+    train_dataset = DermaMNIST(split="train", size=64, download=True)
+    val_dataset = DermaMNIST(split="val", size=64, download=True)
+    test_dataset = DermaMNIST(split="test", size=64, download=True)
     images = np.concatenate([train_dataset.imgs, val_dataset.imgs], axis=0)
     labels = np.concatenate([train_dataset.labels, val_dataset.labels], axis=0)
-    images_result = np.zeros(shape=images.shape)
-    test_images_result = np.zeros(shape=test_dataset.imgs.shape)
-    print(images.shape)
+    return (_rgb_to_gray_ubyte(images), labels,
+            _rgb_to_gray_ubyte(test_dataset.imgs), test_dataset.labels)
+
+
+# DermaMNIST (HAM10000) classes grouped for the binary task: 0 actinic keratoses /
+# intraepithelial carcinoma, 1 basal cell carcinoma and 4 melanoma are malignant; 2 benign
+# keratosis-like lesions, 3 dermatofibroma, 5 melanocytic nevi and 6 vascular lesions benign.
+DERMA_MALIGNANT = (0, 1, 4)
+
+
+def load_medmnist_derma_binary(seed: int = 0):
+    """Class-balanced binary DermaMNIST (64x64, grayscale): malignant (1) vs benign (0).
+
+    The shipped train/val/test splits are pooled (10,015 images); every malignant image
+    (1,954) is kept and the same number of benign images is drawn with a fixed seed, so all
+    splits of a run share one 3,908-image pool and the held-out test set is drawn from it per
+    split (--resample-heldout). Note: HAM10000 holds several images of some lesions and
+    MedMNIST carries no lesion id, so the draw is image-level; the same lesion can appear
+    in both train and test (as in the shipped MedMNIST splits).
+    """
+    parts = [DermaMNIST(split=s, size=64, download=True) for s in ('train', 'val', 'test')]
+    images = np.concatenate([p.imgs for p in parts], axis=0)
+    labels = np.concatenate([np.asarray(p.labels).reshape(-1) for p in parts])
+    malignant = np.isin(labels, DERMA_MALIGNANT)
+    mal_idx = np.flatnonzero(malignant)
+    ben_idx = np.random.default_rng(seed).choice(np.flatnonzero(~malignant), size=mal_idx.size, replace=False)
+    keep = np.sort(np.concatenate([mal_idx, ben_idx]))
+    return _rgb_to_gray_ubyte(images[keep]), malignant[keep].astype(np.int32).reshape((-1, 1))
+
+
+def _rgb_to_gray_ubyte(images):
+    out = np.zeros(shape=images.shape[:-1])
     for i in range(len(images)):
-        images_result[i] = img_as_ubyte(images[i])
-    for i in range(len(test_dataset.imgs)):
-        test_images_result[i] = img_as_ubyte(test_dataset.imgs[i])
-    return images_result, labels, test_images_result, test_dataset.labels
+        out[i] = img_as_ubyte(rgb2gray(images[i]))
+    return out
 
 
 def load_medmnist_blood():
