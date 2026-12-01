@@ -16,7 +16,7 @@ from radiomics_saliency.models import ExplanationWrapper
 
 
 def build_generator(model, extraction_parameters, m, s, device, images_train, *,
-                    computes_attributions: bool, **kwargs):
+                    computes_attributions: bool, labels_train=None, **kwargs):
     """Construct the SaliencyMapGenerator used across steps 3/4/5 and configure its
     Expected-Gradients baseline pool. Verbatim logic from the old experiment.py's
     step-2 prologue.
@@ -32,7 +32,8 @@ def build_generator(model, extraction_parameters, m, s, device, images_train, *,
         eg_samples=int(kwargs.get('eg_samples', 10)),
         n_steps=int(kwargs.get('saliency_n_steps', 20)),
         eg_baseline_chunk=int(kwargs.get('eg_baseline_chunk', 4)),
-        eg_baseline_offset=int(kwargs.get('eg_baseline_offset', 0)))
+        eg_baseline_offset=int(kwargs.get('eg_baseline_offset', 0)),
+        share_attributions=bool(kwargs.get('share_attributions', False)))
     # Baseline choice. 'eg' builds an Expected-Gradients pool from real training images;
     # 'zero' leaves the pool unset so _attribute_batch falls back to captum's default
     # all-zeros baseline. The zero texture matrix is singular -- normalized radiomic
@@ -44,6 +45,9 @@ def build_generator(model, extraction_parameters, m, s, device, images_train, *,
               'in this run.')
     elif kwargs.get('ig_baseline', 'eg') == 'zero':
         print('IG baseline: zero matrix (no Expected-Gradients pool).')
+    elif kwargs.get('ig_baseline', 'eg') == 'stratified':
+        chosen = saliency_map_generator.set_stratified_references(images_train, labels_train)
+        print(f'IG baseline: one training image per class, positions {chosen}.')
     else:
         saliency_map_generator.set_baseline_pool(
             images_train, sample_size=int(kwargs.get('eg_baseline_pool', 64)))
@@ -139,7 +143,9 @@ def run(images_train, images_dev, images_test,
                 **saliency_settings(saliency_map_generator.default_n_steps,
                                     saliency_map_generator.attribution_mode,
                                     saliency_map_generator.eg_samples,
-                                    saliency_map_generator.eg_baseline_offset),
+                                    saliency_map_generator.eg_baseline_offset,
+                                    saliency_map_generator.share_attributions,
+                                    saliency_map_generator.ig_reference),
                 'sample_size': completeness_sample,
                 'per_image': records,
             }, f, indent=2)

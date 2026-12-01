@@ -1,15 +1,20 @@
-maturin>=1.5,<2.0
-numpy
-scipy
-torch
-torchvision
-scikit-image
-scikit-learn
-SimpleITK
-pyradiomics
-captum
-quantus
-pandas
-tqdm
-medmnist
+# Tested with Python 3.12 (x86-64, CUDA 12.6 wheels of torch); the full test suite passes with these versions.
+# The thesis runs used Python 3.11.8 on a Linux/ppc64le GPU server: see README.md, "Environment".
+maturin==1.11.2
+numpy==2.2.6
+scipy==1.16.3
+torch==2.9.1
+torchvision==0.24.1
+scikit-image==0.25.2
+scikit-learn==1.7.2
+SimpleITK==2.5.3
+captum==0.8.0
+quantus==0.6.0
+pandas==2.3.3
+tqdm==4.67.1
+medmnist==3.0.2
+pytest==9.1.1
+# PyRadiomics is only the reference of the feature tests (tests/test_*_vs_pyradiomics.py); this commit
+# installs on Python 3.12, the PyPI release does not.
+pyradiomics @ git+https://github.com/AIM-Harvard/pyradiomics.git@8ed579383b44806651c463d5e691f3b2b57522ab
 -e ./radiomics_rs

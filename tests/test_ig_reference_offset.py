@@ -1,6 +1,6 @@
-"""--eg-baseline-offset, the pipeline key "rfam": false and scripts/seed_model_tree.py
+"""--eg-baseline-offset, the pipeline key "rfam": false and experiments/common/seed_model_tree.py
 (IG-reference KAR study, review weakness 4, 2026-10-28)."""
-import importlib.util
+import importlib
 import json
 import os
 from types import SimpleNamespace
@@ -11,14 +11,9 @@ import torch
 from radiomics_saliency.engines import saliency_engine
 from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator, saliency_settings
 
-ROOT = os.path.join(os.path.dirname(__file__), '..')
-
 
 def load(name):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, 'scripts', f'{name}.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return importlib.import_module(name)
 
 
 def test_offset_is_recorded_only_when_not_zero():
@@ -54,7 +49,7 @@ def test_baseline_indices_start_at_the_offset_and_stay_in_the_pool():
 
 
 def test_rfam_false_builds_only_srfamap_jobs(tmp_path):
-    pipeline = load('pipeline')
+    pipeline = load('experiments.common.pipeline')
     ds = {'name': 'x_ref3', 'dn': 'x', 'out': str(tmp_path), 'stages': ['main'], 'splits': [0],
           'rfam': False, 'metrics': False, 'sal_directions': ['KAR'],
           'sal_strategies': ['postop', 'random-control', 'least-attributed'],
@@ -69,7 +64,7 @@ def test_rfam_false_builds_only_srfamap_jobs(tmp_path):
 
 
 def test_rfam_directions_kar_drops_every_roar_condition(tmp_path):
-    pipeline = load('pipeline')
+    pipeline = load('experiments.common.pipeline')
     ds = {'name': 'x_gl64', 'dn': 'x', 'out': str(tmp_path), 'stages': ['main'], 'splits': [0],
           'sal_directions': ['KAR'], 'rfam_directions': ['KAR'],
           'variants': [{'tag': 'rs_bw1_r3', 'args': '--activation-bin-width 1'}]}
@@ -82,7 +77,7 @@ def test_rfam_directions_kar_drops_every_roar_condition(tmp_path):
 
 
 def test_seed_copies_the_model_only_and_never_overwrites(tmp_path):
-    seed = load('seed_model_tree')
+    seed = load('experiments.common.seed_model_tree')
     src, dst = tmp_path / 'src', tmp_path / 'dst'
     (src / '0' / 'maps').mkdir(parents=True)
     for f in seed.MODEL_FILES:

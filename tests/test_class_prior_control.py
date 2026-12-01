@@ -66,11 +66,7 @@ def test_reproducible_from_the_seed_and_needs_a_prior():
 
 
 def test_pipeline_queues_the_extra_kar_conditions_first():
-    import importlib.util, os
-    spec = importlib.util.spec_from_file_location(
-        'pipeline', os.path.join(os.path.dirname(__file__), '..', 'scripts', 'pipeline.py'))
-    pipeline = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pipeline)
+    from experiments.common import pipeline
     ds = {'name': 'x', 'dn': 'x', 'out': '/tmp/x', 'stages': ['main'], 'splits': [0],
           'sal_kar_extra': ['class-prior'], 'variants': [{'tag': 'rs_bw1_r3', 'args': ''}]}
     conds = [j for j in pipeline.build_jobs(ds, {}) if j.kind == 'cond']

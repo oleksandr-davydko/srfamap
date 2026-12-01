@@ -1,8 +1,30 @@
-**/__pycache__
-radiomics_rs/target/
+# Python
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
 .venv/
+*.egg-info/
+
+# Rust build output
+radiomics_rs/target/
+
+# Experiment outputs and data (never committed; see README)
 results/
+datasets/
 logs_grid/
+*.npy
+!radiomics_rs/src/tests/*.npy
+*.npz
+!tests/data/*.npz
+*.pt
+*.pth
 *.png
+!data/liver_mask.png
 *.gz
 *.zip
+
+# Local tooling
+.vscode/
+.claude/
+.mcp.json
+CLAUDE.md

@@ -1,8 +1,8 @@
 """Wall-clock timing lines for the run logs.
 
-Every timed block prints one ``[timing] <label> <seconds>s`` line to stdout. The grid
-scripts (scripts/grid_unit.sh, scripts/metrics_unit.sh) collect these lines from each run
-and report them next to the run's result, so the log shows where a condition's time went.
+Every timed block prints one ``[timing] <label> <seconds>s`` line to stdout. The job
+scheduler (experiments/common/pipeline.py) keeps each job's log, so these lines sit next to
+the run's result and the log shows where a condition's time went.
 """
 import time
 from contextlib import contextmanager

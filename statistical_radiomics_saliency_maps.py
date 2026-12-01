@@ -24,7 +24,7 @@ if __name__ == '__main__':
         prog='Second-order statistical radiomic features saliency maps benchmark')
     parser.add_argument('-b', '--begin', type=int)
     parser.add_argument('-e', '--end', type=int)
-    parser.add_argument('-d', '--device', type=int)
+    parser.add_argument('-d', '--device', type=int, help='GPU index; negative runs on the CPU')
     parser.add_argument('-dt', '--datapath', type=str)
     parser.add_argument('-dn', '--datasetname', type=str)
     parser.add_argument('-a', '--alpha', type=int, default=0)
@@ -47,9 +47,9 @@ if __name__ == '__main__':
                              'unbalanced runs.')
     parser.add_argument('--pool-splits', action='store_true',
                         help="Merge the dataset's shipped test split back into the pool "
-                             'and redraw the held-out set from all images (PneumoniaMNIST '
-                             'only). Use when the shipped test split is distributionally '
-                             'shifted. Mutually exclusive with --official-splits.')
+                             'and redraw the held-out set from all images (PneumoniaMNIST, '
+                             'BloodMNIST). With --subsample the pool is cut once, before the '
+                             'held-out draw. Mutually exclusive with --official-splits.')
     parser.add_argument('--resample-heldout', action='store_true',
                         help='Redraw the held-out test set in every iteration (seeded by '
                              'the iteration index) instead of holding one fixed test set '
@@ -110,11 +110,12 @@ if __name__ == '__main__':
                         help='Number of EG baselines whose Integrated Gradients are computed in a '
                              'single batched call. Higher = faster but more GPU memory; 1 disables '
                              'batching. Falls back to 1 automatically on out-of-memory.')
-    parser.add_argument('--ig-baseline', type=str, default='eg', choices=['eg', 'zero'],
+    parser.add_argument('--ig-baseline', type=str, default='eg', choices=['eg', 'zero', 'stratified'],
                         help='IG reference point: eg (Expected Gradients averaged over a pool '
-                             'of real training texture matrices, default) or zero (the '
-                             'all-zeros texture matrix). The zero matrix is singular for '
-                             'normalized radiomic features and may produce NaN attributions.')
+                             'of real training texture matrices, default), zero (the '
+                             'all-zeros texture matrix) or stratified (one training image per '
+                             'class, averaged). The zero matrix is singular for normalized '
+                             'radiomic features and may produce NaN attributions.')
     parser.add_argument('--completeness-sample', type=int, default=0,
                         help='Number of test images used for the completeness diagnostic (0 to skip).')
     parser.add_argument('--profile-saliency', action='store_true')
@@ -191,6 +192,10 @@ if __name__ == '__main__':
                         help='Binarise sliding-window RFAMs at the training median of the global '
                              "feature, as Vuong et al. do (config.activation_median_threshold). "
                              'Vuong maps are always binarised.')
+    parser.add_argument('--rfam-store', action='store_true',
+                        help='Take sliding-window RFAMs from the tree\'s shared map store '
+                             '(engines/rfam_store.py, built by experiments/common/build_rfam_store.py) and '
+                             'cache each split\'s ranks as references into it (config.rfam_store).')
     parser.add_argument('--vuong-patch-size', type=int, default=None,
                         help="Side of Vuong RFAM patches (config.vuong_patch_size, default 7; the "
                              'paper used 3x3x3 at texture distance 1).')
@@ -204,8 +209,8 @@ if __name__ == '__main__':
     parser.add_argument('--occlusion-stride', type=int, default=0,
                         help='Occlusion maps: step between patch positions; 0 = half the patch.')
     parser.add_argument('--occlusion-workers', type=int, default=8,
-                        help='Occlusion maps: CPU processes computing the texture matrices of '
-                             'the occluded images.')
+                        help='Occlusion maps: CPU threads (radiomics_rs) computing the texture '
+                             'matrices of the occluded images.')
     parser.add_argument('--regenerate-saliency', action='store_true',
                         help='Recompute the train/dev/test saliency maps even when cached maps '
                              'exist, overwriting them. For changes to the attribution path '
@@ -213,6 +218,11 @@ if __name__ == '__main__':
                              'cached features and weights stale too, which the feature '
                              'version check refuses -- run those into a fresh results '
                              'directory instead.')
+    parser.add_argument('--randomization-seed', type=int, default=0,
+                        help='--step randomization: seed of the random weights.')
+    parser.add_argument('--randomization-dir', type=str, default=None,
+                        help='--step randomization: where the random-weight test maps go, as '
+                             '<dir>/<tree>/<split>/; default <split>/randomization.')
     parser.add_argument('--ris-sigma', type=float, default=10.0,
                         help='Standard deviation, in grey levels, of the rounded Gaussian '
                              'noise the Relative Input Stability metric perturbs inputs with '
@@ -235,6 +245,12 @@ if __name__ == '__main__':
     parser.add_argument('--learning-rate', type=float, default=1e-4,
                         help='Adam learning rate of every training this invocation runs '
                              '(default 1e-4, the original value). See config.learning_rate.')
+    parser.add_argument('--srfamap-metrics-only', action='store_true',
+                        help='--step metrics: the SRFAMap metrics alone, no RFAM, to faithfulness_smm.csv.')
+    parser.add_argument('--share-attributions', action='store_true',
+                        help='Give each pixel its share of a texture-matrix cell attribution instead of '
+                             'the whole cell, so frequent cells are not multiplied by their count. '
+                             'Off in all reported maps. Recorded in the meta file of the map.')
     parser.add_argument('--grey-levels', type=int, default=256,
                         help='Quantise tissue intensities 1..255 to 1..N equal-width levels '
                              'before every texture computation (default 256 = raw 8-bit, '
@@ -243,6 +259,26 @@ if __name__ == '__main__':
                         help='Zone-size columns of the classifier GLSZM; larger zones are '
                              'clipped into the last one (default 0 = the image width, the '
                              'original). See config.glszm_max_size.')
+    parser.add_argument('--isolate-feature', type=str, default=None,
+                        help='Global feature index SRFAMap attributes through alone, or rank1 for '
+                             'each explained image\'s own RFAM rank-1 feature: the other '
+                             'features stay at the image\'s own values, so the map is that '
+                             'feature\'s texture matrix only. Needs --saliency-batch-size 1. '
+                             'Recorded in the meta file of the map. See config.isolate_feature.')
+    parser.add_argument('--randomize-weights', type=str, default=None,
+                        help='Random-weight SRFAMap maps for KAR/ROAR (model randomisation): split '
+                             '(a seed of its own per split) or an int seed. The trained model '
+                             'predicts the labels, its weights are re-initialised in memory and '
+                             'the maps are built with the random model; nothing is trained and '
+                             'weights.pth is not written. Recorded in the meta file of the map. '
+                             'See config.randomize_weights.')
+    parser.add_argument('--train-folds', type=int, default=config.train_folds,
+                        help='Folds of the train/dev pool every training runs on, keeping the '
+                             'model of the fold with the lowest dev loss (default '
+                             f'{config.train_folds}). --select-on, --warmup-epochs and '
+                             '--snapshot-epoch then have no effect. 0 trains on one train/dev '
+                             'split, as every tree before 2026-11-07: retrains in such a tree '
+                             'need 0. See config.train_folds.')
     parser.add_argument('--snapshot-epoch', type=int, default=0,
                         help='Epoch inside the warm-up whose model is kept as a candidate '
                              'checkpoint whatever its dev score; later epochs must beat it '
@@ -275,14 +311,15 @@ if __name__ == '__main__':
                         help='Skip activation map generation, visualization, and faithfulness '
                              'metric computation.')
     parser.add_argument('--step', type=str, default=None,
-                        choices=['features', 'train', 'predict', 'saliency', 'occlusion', 'rfam', 'metrics', 'roar', 'kar'],
+                        choices=['features', 'train', 'predict', 'saliency', 'randomization', 'occlusion', 'rfam', 'metrics', 'roar',
+                                 'kar'],
                         help='Run only this pipeline step against an existing --resultdir '
                              'model_path instead of the full pipeline, loading whatever that '
                              'step needs from cache (an existing base model for every step '
                              'except features/train). Useful for ad-hoc single-condition '
                              're-runs without recomputing everything upstream.')
     args = parser.parse_args()
-    config.device = torch.device(f'cuda:{args.device}')
+    config.device = torch.device('cpu' if args.device < 0 else f'cuda:{args.device}')
     config.mlp_hidden_size = args.hidden_size
     config.mlp_hidden_layers = args.hidden_layers
     config.mlp_dropout = args.dropout
@@ -293,6 +330,7 @@ if __name__ == '__main__':
                           patch_size=args.vuong_patch_size, min_roi_fraction=args.vuong_min_roi_fraction)
     print(f'RFAM variant: {config.activation_method} '
           f'({rfam_engine.rfam_variant() or "legacy pyradiomics"})')
+    config.rfam_store = bool(args.rfam_store)
     config.ris_noise_sigma = args.ris_sigma
     config.selection_criterion = args.select_on
     config.class_weighting = args.class_weights
@@ -302,7 +340,22 @@ if __name__ == '__main__':
     if args.glszm_max_size < 0:
         raise ValueError(f'--glszm-max-size must be >= 0; got {args.glszm_max_size}.')
     config.glszm_max_size = args.glszm_max_size
+    if args.isolate_feature is not None and args.saliency_batch_size != 1:
+        raise ValueError('--isolate-feature needs --saliency-batch-size 1 (the held features '
+                         'are one image\'s own).')
+    config.isolate_feature = (None if args.isolate_feature is None else
+                              'rank1' if args.isolate_feature == 'rank1' else int(args.isolate_feature))
+    if args.randomize_weights is not None and args.randomize_weights != 'split':
+        int(args.randomize_weights)   # 'split' or an int seed; anything else fails here
+    config.randomize_weights = (None if args.randomize_weights is None else
+                                'split' if args.randomize_weights == 'split' else int(args.randomize_weights))
     config.snapshot_epoch = args.snapshot_epoch
+    if args.train_folds == 1 or args.train_folds < 0:
+        raise ValueError(f'--train-folds must be 0 or at least 2; got {args.train_folds}.')
+    if args.train_folds and args.official_splits:
+        raise ValueError('--official-splits keeps the shipped train/dev division, which folds '
+                         'would discard: pass --train-folds 0 with it.')
+    config.train_folds = args.train_folds
     if args.pool_splits and args.official_splits:
         raise ValueError('--pool-splits and --official-splits are mutually exclusive: '
                          'pooling discards the shipped division that --official-splits '
@@ -321,11 +374,19 @@ if __name__ == '__main__':
          heldout_test_ids, train_dev_groups) = \
             load_dataset_with_heldout_test(args.datasetname, args.datapath,
                                            heldout_seed=heldout_seed,
-                                           pool_splits=args.pool_splits)
+                                           pool_splits=args.pool_splits,
+                                           pool_subsample=args.subsample if args.pool_splits else 0,
+                                           pool_balance=args.balance_labels)
         if train_dev_groups is not None:
             print(f'patient-grouped split: {np.unique(train_dev_groups).size} distinct '
                   f'groups in train/dev pool (no group appears in the held-out test set)')
-        if args.subsample:
+        if args.subsample and args.pool_splits:
+            # cut once from the pool before the held-out draw (data.datasets.load_dataset_with_heldout_test)
+            print(f'pool subsampled to {args.subsample} (balanced={args.balance_labels}) before the held-out draw: '
+                  f'train_dev={train_dev_images.shape[0]} test={heldout_test_images.shape[0]} '
+                  f'train_dev per class={np.bincount(train_dev_labels.reshape(-1)).tolist()} '
+                  f'test per class={np.bincount(heldout_test_labels.reshape(-1)).tolist()}')
+        elif args.subsample:
             (train_dev_images, train_dev_labels, heldout_test_images, heldout_test_labels,
              heldout_test_ids, train_dev_groups) = subsample_loaded_dataset(
                     train_dev_images, train_dev_labels, heldout_test_images,
@@ -404,14 +465,17 @@ if __name__ == '__main__':
 
         common_kwargs = dict(
             test_ids=heldout_test_ids,
+            groups=train_dev_groups,
             alpha=args.alpha, delta=args.delta, omit_zeros=args.omitzeros,
             skip_training=args.skiptraining, model_type_name=args.model,
             saliency_batch_size=args.saliency_batch_size,
             saliency_n_steps=args.saliency_n_steps,
             attribution_mode=args.attribution_mode,
             ig_baseline=args.ig_baseline,
+            srfamap_metrics_only=args.srfamap_metrics_only,
             eg_samples=args.eg_samples,
             eg_baseline_offset=args.eg_baseline_offset,
+            share_attributions=args.share_attributions,
             eg_baseline_pool=args.eg_baseline_pool,
             eg_baseline_chunk=args.eg_baseline_chunk,
             completeness_sample=args.completeness_sample,
@@ -421,6 +485,8 @@ if __name__ == '__main__':
             occlusion_patch=args.occlusion_patch,
             occlusion_stride=args.occlusion_stride,
             occlusion_workers=args.occlusion_workers,
+            randomization_seed=args.randomization_seed,
+            randomization_dir=args.randomization_dir,
             run_roar=not args.skip_roar,
             roar_sign=args.roar_sign,
             roar_map=args.roar_map,

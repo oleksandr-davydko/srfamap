@@ -1,7 +1,5 @@
 """Occlusion maps (engines/occlusion.py, steps/occlusion.py) and their KAR/ROAR wiring."""
-import importlib.util
 import json
-import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,6 +18,21 @@ def _fake_texture(image, configs, mask=None):
     return [np.array([kept[:, :image.shape[1] // 2].sum()], dtype='float32')]
 
 
+def _fake_occluded(image, configs, boxes, threads=0):
+    # The batched counterpart: one (K, 1) "matrix" per configuration, box k masked out.
+    masks = []
+    for r0, r1, c0, c1 in np.asarray(boxes).reshape(-1, 4):
+        m = np.zeros(image.shape, dtype='uint8')
+        m[r0:r1 + 1, c0:c1 + 1] = 1
+        masks.append(m)
+    return [np.stack([_fake_texture(image, configs, mask=m)[0] for m in masks]).reshape(len(masks), -1)]
+
+
+def _use_fake(monkeypatch, texture=_fake_texture, occluded=_fake_occluded):
+    monkeypatch.setattr(occlusion, 'get_texture_matrices', texture)
+    monkeypatch.setattr(occlusion, 'get_occluded_texture_matrices', occluded)
+
+
 class FakeModel(torch.nn.Module):
     def forward(self, x):                 # logits [0, v]: class 1 margin = v
         return torch.cat([torch.zeros_like(x[:, :1]), x[:, :1]], dim=1)
@@ -27,7 +40,7 @@ class FakeModel(torch.nn.Module):
 
 @pytest.fixture
 def explainer(monkeypatch):
-    monkeypatch.setattr(occlusion, 'get_texture_matrices', _fake_texture)
+    _use_fake(monkeypatch)
     with occlusion.OcclusionExplainer(FakeModel(), [], 'cpu', patch=4, stride=2, workers=1) as e:
         yield e
 
@@ -59,18 +72,15 @@ def test_sign_follows_the_predicted_class(explainer):
     np.testing.assert_allclose(for_zero, -for_one, atol=1e-5)
 
 
-def test_worker_vector_is_the_vectorizer_input():
+def test_flattened_vectors_are_the_vectorizer_input():
     from radiomics_saliency.models import RadiomicMatricesVectorizer
     mats = [np.arange(6, dtype='float64').reshape(2, 3), np.ones((2, 2), dtype='float32')]
-    occlusion._WORKER['configs'] = []
     expected = RadiomicMatricesVectorizer([]).transform(mats).numpy().ravel()
-    import radiomics_saliency.engines.occlusion as engine
-    original = engine.get_texture_matrices
-    engine.get_texture_matrices = lambda image, configs, mask=None: mats
-    try:
-        np.testing.assert_array_equal(occlusion._vector((np.ones((4, 4)), (0, 0, 2))), expected)
-    finally:
-        engine.get_texture_matrices = original
+    batched = [np.stack([m, 2 * m]) for m in mats]                       # two copies
+    vectors = occlusion._flatten(batched)
+    assert vectors.dtype == np.float32 and vectors.shape == (2, expected.size)
+    np.testing.assert_array_equal(vectors[0], expected)
+    np.testing.assert_array_equal(vectors[1], 2 * expected)
 
 
 def test_explain_matches_explain_one(explainer):
@@ -82,18 +92,32 @@ def test_explain_matches_explain_one(explainer):
 
 
 def test_patches_without_tissue_are_skipped(explainer, monkeypatch):
-    calls = []
-    monkeypatch.setattr(occlusion, 'get_texture_matrices',
-                        lambda image, configs, mask=None: calls.append(mask) or _fake_texture(image, configs, mask))
+    seen = []
+    _use_fake(monkeypatch, occluded=lambda image, configs, boxes, threads=0:
+              seen.extend(map(tuple, boxes)) or _fake_occluded(image, configs, boxes))
     image = np.zeros((16, 16), dtype='uint8')
     image[:4, :4] = 10
     explainer.explain_one(image, predicted=1)
-    # the intact image + only the patches touching the 4x4 tissue corner (positions 0 and 2 per axis)
-    assert len(calls) == 1 + 4
+    # only the patches touching the 4x4 tissue corner (positions 0 and 2 per axis),
+    # as inclusive (r0, r1, c0, c1)
+    assert sorted(seen) == [(y, y + 3, x, x + 3) for y in (0, 2) for x in (0, 2)]
+
+
+def test_copies_are_scored_in_batches_in_box_order(monkeypatch):
+    _use_fake(monkeypatch)
+    image = np.random.default_rng(0).integers(1, 50, (16, 16)).astype('uint8')
+    with occlusion.OcclusionExplainer(FakeModel(), [], 'cpu', patch=2, stride=2, workers=1, batch_size=256) as one:
+        whole = one.explain_one(image, predicted=1)
+    with occlusion.OcclusionExplainer(FakeModel(), [], 'cpu', patch=2, stride=2, workers=1, batch_size=5) as small:
+        np.testing.assert_array_equal(small.explain_one(image, predicted=1), whole)
+    # and without the context manager
+    np.testing.assert_array_equal(
+        occlusion.OcclusionExplainer(FakeModel(), [], 'cpu', patch=2, stride=2, workers=1, batch_size=7)
+        .explain_one(image, predicted=1), whole)
 
 
 def test_step_caches_with_settings_and_refuses_other_settings(tmp_path, monkeypatch):
-    monkeypatch.setattr(occlusion, 'get_texture_matrices', _fake_texture)
+    _use_fake(monkeypatch)
     generator = SimpleNamespace(wrapped_mlp=FakeModel(), feature_configs=[], device='cpu')
     images = np.full((3, 16, 16), 10, dtype='uint8')
     labels = [1, 0, 1]
@@ -116,11 +140,8 @@ def test_condition_directories_are_labelled_occ():
 
 
 def _pipeline():
-    spec = importlib.util.spec_from_file_location(
-        'pipeline', os.path.join(os.path.dirname(__file__), '..', 'scripts', 'pipeline.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    from experiments.common import pipeline
+    return pipeline
 
 
 def test_pipeline_builds_the_occlusion_arm():
@@ -150,7 +171,7 @@ class ThreeClassModel(torch.nn.Module):
 
 @pytest.mark.parametrize('target', ['pairwise', 'ovr_margin', 'logit'])
 def test_occlusion_scores_the_requested_target(monkeypatch, target):
-    monkeypatch.setattr(occlusion, 'get_texture_matrices', _fake_texture)
+    _use_fake(monkeypatch)
     image = np.full((8, 8), 10, dtype='uint8')
     with occlusion.OcclusionExplainer(ThreeClassModel(), [], 'cpu', patch=8, stride=8, workers=1,
                                       target=target) as e:
@@ -165,7 +186,7 @@ def test_occlusion_scores_the_requested_target(monkeypatch, target):
 
 def test_occlusion_target_is_recorded_and_pairwise_keeps_the_old_wording(tmp_path, monkeypatch):
     assert occlusion.occlusion_settings(7, 7)['target'] == 'pairwise logit margin'
-    monkeypatch.setattr(occlusion, 'get_texture_matrices', _fake_texture)
+    _use_fake(monkeypatch)
     images = np.full((2, 16, 16), 10, dtype='uint8')
     generator = SimpleNamespace(wrapped_mlp=FakeModel(), feature_configs=[], device='cpu', attribution_mode='logit')
     occlusion_step.run(images, images[:1], images[:1], [1, 1], [1], [1], generator, str(tmp_path),
@@ -179,10 +200,7 @@ def test_occlusion_target_is_recorded_and_pairwise_keeps_the_old_wording(tmp_pat
 
 
 def test_pipeline_occlusion_arm_can_be_kar_only():
-    spec = importlib.util.spec_from_file_location(
-        'pipeline', os.path.join(os.path.dirname(__file__), '..', 'scripts', 'pipeline.py'))
-    pipeline = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pipeline)
+    from experiments.common import pipeline
     ds = {'name': 'x', 'dn': 'x', 'out': '/tmp/x', 'stages': ['main'], 'splits': [0],
           'occlusion': {'patch': 7, 'stride': 7, 'directions': ['KAR'],
                         'strategies': ['postop', 'random-control', 'least-attributed']},
@@ -193,12 +211,57 @@ def test_pipeline_occlusion_arm_can_be_kar_only():
 
 
 def test_pipeline_occlusion_arm_can_be_limited_to_some_splits():
-    spec = importlib.util.spec_from_file_location(
-        'pipeline', os.path.join(os.path.dirname(__file__), '..', 'scripts', 'pipeline.py'))
-    pipeline = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pipeline)
+    from experiments.common import pipeline
     ds = {'name': 'x', 'dn': 'x', 'out': '/tmp/x', 'stages': ['main'], 'splits': [0, 1, 2],
           'occlusion': {'patch': 7, 'stride': 7, 'splits': [0, 2]}, 'variants': [{'tag': 'rs_bw1_r3', 'args': ''}]}
     jobs = pipeline.build_jobs(ds, {})
     assert sorted(j.split for j in jobs if j.name == 'maps_occlusion') == [0, 2]
     assert {j.split for j in jobs if j.kind == 'cond' and '_occ_' in j.name} == {0, 2}
+
+
+class LinearModel(torch.nn.Module):
+    """Two logits from fixed random projections of the raw model input, so every matrix
+    cell of every configuration moves the score."""
+    def __init__(self, size):
+        super().__init__()
+        g = torch.Generator().manual_seed(0)
+        self.w = torch.randn(size, 2, generator=g, dtype=torch.float64) / size
+
+    def forward(self, x):
+        return (x.double() @ self.w).float()
+
+
+def test_occlusion_map_with_real_extraction_equals_full_recomputation(monkeypatch):
+    """End to end on the classifier's 14 configurations: the incremental occluded matrices
+    give the same logits, hence the same map, as recomputing every copy from scratch with
+    the patch masked (the extraction before 2026-11-11)."""
+    pytest.importorskip('radiomics_rs')
+    from radiomics_saliency import config
+    from radiomics_saliency.feature_extraction import get_texture_matrices
+    from radiomics_saliency.steps.features import build_extraction_parameters
+    monkeypatch.setattr(config, 'image_max_width', 24)
+    monkeypatch.setattr(config, 'glszm_max_size', 0)
+    configs = build_extraction_parameters(24)
+    rng = np.random.default_rng(3)
+    image = rng.integers(1, 6, (24, 24)).astype('uint8')
+    image[:, :5] = 0                                                     # some background
+    image[8:16, 8:16] = 4                                                # a zone larger than a patch
+    with occlusion.OcclusionExplainer(None, configs, 'cpu', patch=7, stride=7, workers=2, batch_size=4) as e:
+        boxes = e.boxes(image)
+        size = occlusion._flatten([np.asarray(m)[None] for m in get_texture_matrices(image, configs)]).shape[1]
+        e.wrapped_mlp = LinearModel(size)
+        logits = e._all_logits(image, boxes)
+        new_map = e._map(image, boxes, logits, predicted=1)
+
+        def full(box):
+            if box is None:
+                return get_texture_matrices(image, configs)
+            y, x, p = box
+            m = np.zeros(image.shape, dtype='uint8')
+            m[y:y + p, x:x + p] = 1
+            return get_texture_matrices(image, configs, mask=m)
+        reference = np.concatenate([occlusion._flatten([np.asarray(m)[None] for m in full(b)])
+                                    for b in [None] + boxes])
+        expected = e._logits(reference)
+    np.testing.assert_allclose(logits, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(new_map, e._map(image, boxes, expected, predicted=1), rtol=1e-4, atol=1e-6)

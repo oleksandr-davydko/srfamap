@@ -1,23 +1,18 @@
-"""scripts/ig_steps_study.py statistics and the --study steps command of
-scripts/run_ig_reference_study.py (32 vs 128 IG steps, 2026-10-31)."""
-import importlib.util
+"""experiments/diagnostics/ig_steps_study.py statistics and the --study steps command of
+experiments/diagnostics/run_ig_reference_study.py (32 vs 128 IG steps, 2026-10-31)."""
+import importlib
 import os
 
 import numpy as np
 import pytest
 
-ROOT = os.path.join(os.path.dirname(__file__), '..')
-
 
 def load(name):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, 'scripts', f'{name}.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return importlib.import_module(name)
 
 
-study = load('ig_steps_study')
-runner = load('run_ig_reference_study')
+study = load('experiments.diagnostics.ig_steps_study')
+runner = load('experiments.diagnostics.run_ig_reference_study')
 
 
 def test_identical_maps_agree_fully_and_shuffled_ones_near_chance():
@@ -61,10 +56,10 @@ def test_runner_builds_a_steps_study_command(tmp_path):
     for f in runner.MODEL_FILES:
         open(os.path.join(dst, f), 'w').close()
     cmd, _, _ = runner.study_command(pipeline, cfg, ds, 0, 3, scratch, '0', 0, 'steps', '32,128')
-    assert cmd[1].endswith('ig_steps_study.py') and cmd[cmd.index('--steps') + 1] == '32,128'
+    assert cmd[1:3] == ['-m', 'experiments.diagnostics.ig_steps_study'] and cmd[cmd.index('--steps') + 1] == '32,128'
     assert '--references' not in cmd[:cmd.index('--')]
     rest = cmd[cmd.index('--') + 1:]
     assert rest[rest.index('--step') + 1] == 'saliency' and rest[rest.index('-r') + 1] == os.path.dirname(dst)
     # the reference study is unchanged by default
     cmd, _, _ = runner.study_command(pipeline, cfg, ds, 0, 3, scratch, '0,1', 0)
-    assert cmd[1].endswith('ig_reference_study.py')
+    assert cmd[1:3] == ['-m', 'experiments.diagnostics.ig_reference_study']

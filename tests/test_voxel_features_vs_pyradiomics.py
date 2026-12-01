@@ -13,7 +13,8 @@ GLSZM, GLDM and NGTDM follow PyRadiomics: per-voxel matrices equal cMatrices cel
 cell, and whole maps equal the pipeline's PyRadiomics extractor
 (SaliencyMapGenerator._build_activation_extractor + _place_feature_map).
 
-Exhaustive map comparison for those three: scripts/rfam_fast_compare.py.
+An exhaustive whole-map comparison for those three was run once with a separate script that is
+not part of this repository.
 """
 import logging
 import types

@@ -105,3 +105,33 @@ def test_activation_map_is_binary_and_patchwise_constant():
         assert np.unique(activated[r0:r1, c0:c1][roi[r0:r1, c0:c1]]).size == 1
     # Pixels of dropped patches have no value and are never activated.
     assert not activated[np.isnan(local)].any()
+
+
+def test_store_map_binarised_equals_the_vuong_rfam():
+    """The RFAM store (2026-11-09) keeps SaliencyMapGenerator.vuong_patch_map and binarises it
+    per split on loading; that must give exactly what activation_maps_of returns."""
+    from radiomics_saliency.engines import rfam_store
+    from radiomics_saliency.engines.saliency_engine import SaliencyMapGenerator
+    generator = object.__new__(SaliencyMapGenerator)
+    generator.feature_configs = CONFIGS
+    generator.device = 'cpu'
+    generator.profile_enabled = False
+    generator._record_time = lambda *a, **k: None
+    n = sum(len(get_method_features_list(m)) for m, _ in CONFIGS)
+    generator.feature_mean = torch.zeros(n)
+    generator.feature_std = torch.ones(n)
+    old = (config.activation_method, config.vuong_patch_size, config.vuong_min_roi_fraction)
+    config.activation_method, config.vuong_patch_size, config.vuong_min_roi_fraction = 'vuong', 7, 1 / 3
+    try:
+        for image in _kermany()[:2]:
+            for index in (0, 5, 17):
+                raw = generator.vuong_patch_map(image, index)
+                assert np.isnan(raw[image == 0]).all()
+                threshold = float(np.nanmedian(raw))
+                medians = torch.zeros(n)
+                medians[index] = threshold
+                (expected,), _ = generator.activation_maps_of(image, [index], medians)
+                assert np.array_equal(rfam_store.binarize(raw, threshold), expected)
+                assert 0 < expected[image > 0].mean() < 1
+    finally:
+        config.activation_method, config.vuong_patch_size, config.vuong_min_roi_fraction = old

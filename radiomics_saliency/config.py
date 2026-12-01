@@ -39,6 +39,14 @@ mlp_dropout = 0.2
 # must then share one value or depth and batch size are confounded.
 train_batch_size = 60
 
+# Folds of the train/dev pool that every training runs on (training.train_on_folds): one
+# model per fold by lowest dev loss, with patience and no warm-up or snapshot, and the model
+# of the fold with the lowest dev loss is kept. warmup_epochs, snapshot_epoch and
+# selection_criterion then have no effect. 0 is the single train/dev split those settings
+# drive, which every tree before 2026-11-07 was trained under: a retrain in such a tree needs
+# 0 too (training.check_training_rule). Base model and retrains always share one value.
+train_folds = 5
+
 # Quadrature of SRFAMap's Integrated Gradients (SaliencyMapGenerator's margin target: the
 # saliency maps, the completeness check and the metrics' SMM); the step count is
 # --saliency-n-steps (default 32). 'gausslegendre' is captum's rule. 'packed' maps
@@ -50,7 +58,7 @@ train_batch_size = 60
 # 64: 3.5% / 1.2%, 128: 1.0% / 0.4%. Without the gate (every map before 2026-10-04,
 # gausslegendre 32) kermany was 16.9% and did not improve with steps. So the gate does the
 # work; gausslegendre at 32 steps is kept (user decision, 2026-10-04: 64 would halve the
-# remaining error at twice the cost). packed stays available. RFAM's own IG (the global-feature ranking, n_steps=5) uses neither setting.
+# remaining error at twice the cost). packed stays available. RFAM's own IG (the global-feature ranking, activation_ig_steps) uses neither setting.
 ig_rule = 'gausslegendre'
 ig_packed_power = 3
 
@@ -103,6 +111,16 @@ activation_backend = 'radiomics_rs'
 # handles. RFAM maps are forward-only; the classifier's differentiable MCC
 # (GlcmFeatures, used by SRFAMap) does not go through this.
 activation_mcc_eigen_device = 'cpu'
+# Integrated-Gradients steps of the global-feature ranking that picks each image's RFAM
+# features (ranks 1-3, neg, zero): IG of the bare MLP over the standardised global features.
+# 5 until 2026-11-08; raised to 20 (user decision) so the ranking cannot be questioned for a
+# coarse path integral. RFAM caches record it (rfam_engine) and one built with another
+# value is refused; caches without the record are the old 5-step ones.
+activation_ig_steps = 20
+# Take sliding-window RFAMs from the tree's shared store of (image, feature) maps and cache
+# each split's ranks as references into it (engines/rfam_store.py, --rfam-store). Off: every
+# split builds and stores its own maps, as every tree before 2026-11-08.
+rfam_store = False
 # Binarise every RFAM as Vuong et al. define their activation maps (Front. Oncol. 2020):
 # a pixel is activated (1) when its local feature value exceeds the training cohort's
 # median of the global feature, else 0. Off by default: the maps then carry the graded
@@ -145,6 +163,10 @@ vuong_min_roi_fraction = 1 / 3
 # through the explanation itself. The price is realism: the images' own acquisition noise
 # is ~1.5 grey levels (wavelet MAD; p90 2.3), so sigma 10 is several times larger, and
 # more perturbations flip the prediction, which RIS records as NaN.
+# The sigma is in grey levels of a 256-level image: with --grey-levels L it is scaled to
+# sigma * L / 256 and the noisy pixels are clipped to [1, L] (ris_noise_settings), so a
+# 64-level tree gets the same relative noise as a 256-level one (2026-11-08: unscaled, it
+# flipped 50% of Kermany gl64 predictions against 13% scaled and 17% on Kermany 256).
 ris_noise_sigma = 10.0
 
 # Which dev statistic picks the checkpoint during training: 'mcc' keeps the epoch with the
@@ -187,3 +209,21 @@ grey_levels = 256
 # zones in 90% of images (~9% of pixels); the largest zone over all 17,092 images is 1,830
 # px (2026-10-31), so --glszm-max-size 1830 clips none. Stamped and checked like grey_levels.
 glszm_max_size = 0
+
+# Global feature index (into global_feature_table) SRFAMap attributes through alone, 'rank1'
+# for each explained image's own RFAM rank-1 feature (rank_activation_features), or None.
+# With an index the explanation wrapper holds the other features at the image's own values,
+# so IG reaches only that feature's texture matrix and the map shows how the feature's cells
+# move the target (completeness: f(x) - f(x with that feature at the reference's value)).
+# The model is not changed. Stamped into the saliency meta and checked on reuse (2026-11-11).
+isolate_feature = None
+
+# Random-weight SRFAMap maps (model randomisation, Adebayo et al. 2018) for KAR (2026-11-19):
+# None, 'split' (a seed of its own per split, from steps.randomization.weight_seed) or an int
+# seed. The trained model of the split predicts the labels, then its weights are re-initialised
+# in memory and the train/dev/test maps are built with the random model; weights.pth is never
+# written and nothing is trained. random_weights_seed is the seed resolved for the current
+# split by the pipeline driver; it is stamped into the saliency meta and checked on reuse, so
+# a random-weight map never passes for a trained-model map, nor the reverse.
+randomize_weights = None
+random_weights_seed = None

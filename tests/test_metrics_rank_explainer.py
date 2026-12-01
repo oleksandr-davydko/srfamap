@@ -30,7 +30,8 @@ class FakeGenerator:
             # as the real one: quantus gets y_batch=labels[i] and hands it to the explainer
             explain_func(None, images[:1].reshape((1, 1) + images.shape[1:]), labels[0])
         n = len(images)
-        return {'faithfulnessCorrelation': [0.0] * n, 'sparseness': [0.0] * n, 'relativeInputStability': [0.0] * n}
+        return {'faithfulnessEstimate': [0.0] * n, 'faithfulnessEstimateSpearman': [0.0] * n,
+                'sparseness': [0.0] * n, 'relativeInputStability': [0.0] * n}
 
 
 def _raw_features(inputs, params, progress):
@@ -47,10 +48,28 @@ def test_each_amm_is_reexplained_with_its_own_rank(tmp_path, monkeypatch):
     monkeypatch.setattr(metrics, 'generate_features', _raw_features)
     gen = FakeGenerator()
     images, maps = _inputs()
-    gen.generate_saliency_map = lambda image, target: np.zeros(image.shape, dtype='float32')
+    gen.generate_saliency_maps = lambda images, targets, **kwargs: np.zeros(images.shape, dtype='float32')
     metrics.run(images, np.zeros((2, 1)), None, np.ones_like(images, dtype='float32'), maps,
                 np.zeros(2), None, None, gen, None, str(tmp_path))
     assert gen.selections == [(1,), (2,), (3,)]
+
+
+def test_rfam_metrics_do_not_score_the_srfamap(tmp_path, monkeypatch):
+    """2026-11-08: the SRFAMap is scored once per split by run_srfamap (faithfulness_smm.csv);
+    the RFAM step scores ranks 1-3 only and never re-explains with the SRFAMap."""
+    monkeypatch.setattr(metrics, 'generate_features', _raw_features)
+    gen = FakeGenerator()
+    images, maps = _inputs()
+
+    def no_srfamap(*args, **kwargs):
+        raise AssertionError('the RFAM metrics step re-explained with the SRFAMap')
+
+    gen.generate_saliency_maps = no_srfamap
+    metrics.run(images, np.zeros((2, 1)), None, None, maps, np.zeros(2), None, None, gen, None, str(tmp_path))
+    assert len(gen.labels) == 3
+    (out,) = [p for p in tmp_path.iterdir() if p.name.startswith('faithfulness')]
+    header = out.read_text().splitlines()[0]
+    assert 'SMM_' not in header and all(f'AMM{r}_FaithfulnessEstimate' in header for r in (1, 2, 3))
 
 
 def test_control_maps_are_reexplained_with_their_control(tmp_path, monkeypatch):
@@ -69,9 +88,9 @@ def test_metrics_score_the_predicted_class_not_the_true_one(tmp_path, monkeypatc
     Stability must target it (until 2026-11-01 the true labels were passed)."""
     monkeypatch.setattr(metrics, 'generate_features', _raw_features)
     true, predicted = np.array([[0], [1]]), np.array([1, 1])
-    for selections, calls in (((1, 2, 3), 4), (('neg',), 1)):
+    for selections, calls in (((1, 2, 3), 3), (('neg',), 1)):
         gen = FakeGenerator()
-        gen.generate_saliency_map = lambda image, target: np.zeros(image.shape, dtype='float32')
+        gen.generate_saliency_maps = lambda images, targets, **kwargs: np.zeros(images.shape, dtype='float32')
         images, maps = _inputs()
         metrics.run(images, true, None, np.ones_like(images, dtype='float32'), maps,
                     predicted, None, None, gen, None, str(tmp_path), selections=selections)
@@ -85,7 +104,7 @@ def test_reexplanation_uses_standardised_features(tmp_path, monkeypatch):
     expected = (torch.tensor(RAW) - MEAN[0]) / STD[0]
     for selections in ((1, 2, 3), ('neg',)):
         gen = FakeGenerator()
-        gen.generate_saliency_map = lambda image, target: np.zeros(image.shape, dtype='float32')
+        gen.generate_saliency_maps = lambda images, targets, **kwargs: np.zeros(images.shape, dtype='float32')
         images, maps = _inputs()
         metrics.run(images, np.zeros((2, 1)), None, np.ones_like(images, dtype='float32'), maps,
                     np.zeros(2), None, None, gen, None, str(tmp_path), selections=selections)

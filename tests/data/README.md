@@ -6,7 +6,7 @@ datasets.
 `kermany_samples.npz` -- three 64x64 chest X-rays from the Kermany/Zhang pediatric
 chest X-ray collection (Kermany et al., *Cell* 2018; Mendeley Data, CC BY 4.0),
 centre-cropped and resized exactly as PneumoniaMNIST's 64px release
-(`scripts/build_kermany_pneumonia.py`). Key `images`, shape (3, 64, 64), uint8.
+(`experiments/common/build_kermany_pneumonia.py`). Key `images`, shape (3, 64, 64), uint8.
 
 | index | source | why |
 |---|---|---|

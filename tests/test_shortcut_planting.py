@@ -63,3 +63,19 @@ def test_marks_plant_one_glyph_on_one_class_only():
         np.testing.assert_array_equal(img[r:r + 16, c:c + 16] == datasets.SHORTCUT_VALUE,
                                       datasets.SHORTCUT_GLYPHS['16'][0])
     assert datasets.SHORTCUT_DATASETS['liver_fatty_masked_shortcut16fatty1'] == ('16', {1: 0})
+
+
+def test_outside_glyph_stays_clear_of_the_tissue():
+    """'liver_fatty_masked_shortcut16fatty1out': glyph on background, SHORTCUT_GAP from tissue."""
+    images, labels = _masked_images()
+    images[:, :, :44] = 0                     # room for a 16-wide window plus the gap
+    stamped, corners = datasets.plant_shortcut(images, labels, glyph='16', marks={1: 0}, outside=True)
+    y, gap = labels.ravel(), datasets.SHORTCUT_GAP
+    np.testing.assert_array_equal(stamped[y == 0], images[y == 0])
+    for src, img, (r, c) in zip(images[y == 1], stamped[y == 1], corners[y == 1]):
+        assert not src[max(r - gap, 0):r + 16 + gap, max(c - gap, 0):c + 16 + gap].any()
+        np.testing.assert_array_equal(img[r:r + 16, c:c + 16] == datasets.SHORTCUT_VALUE,
+                                      datasets.SHORTCUT_GLYPHS['16'][0])
+        assert (img == datasets.SHORTCUT_VALUE).sum() == datasets.SHORTCUT_GLYPHS['16'][0].sum()
+    assert len({tuple(x) for x in corners}) > 1
+    assert 'liver_fatty_masked_shortcut16fatty1out' in datasets.SHORTCUT_OUTSIDE

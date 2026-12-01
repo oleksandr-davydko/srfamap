@@ -13,22 +13,23 @@ predicted class), negative = evidence against it.
 Patches without any tissue (all pixels 0) are skipped -- excluding background changes no
 texture matrix -- and the map is 0 outside tissue.
 
-Throughput (measured 2026-10-18 on AICL6, liver 256x256, 164 occluded copies per image, GPUs
-shared with the grid): the texture matrices are computed in a CPU process pool and returned
-already flattened into the model's input vector (what RadiomicMatricesVectorizer.transform
-does -- doing it in the parent took ~8 s per image); the next image's extraction runs while
-the current one is scored; torch is held to one CPU thread meanwhile, as 160 spinning
-intra-op threads in the parent slowed everything on the loaded host.
+Extraction (2026-11-11): the occluded copies' texture matrices come from
+feature_extraction.get_occluded_texture_matrices -- radiomics_rs computes each copy from the
+intact image's matrices, correcting only the cells the patch can change (runs and zones the
+patch cuts are followed to their full extent), in parallel over the copies (rayon,
+`workers` threads; 0 = RAYON_NUM_THREADS). They equal the full masked recomputation
+(tests/test_occluded_matrices.py). Copies are extracted and scored `batch_size` at a time,
+the next batch extracted while the current one is scored. torch is held to one CPU thread
+meanwhile. (Before, every copy was recomputed from scratch in a process pool and shipped to
+the parent as ~2.9 MB of float32 -- ~4 GB per 256x256 image at 7x7 patches.)
 """
-import multiprocessing as mp
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
 from tqdm import tqdm
 
-from radiomics_saliency.feature_extraction import get_texture_matrices
-
-_WORKER = {}
+from radiomics_saliency.feature_extraction import get_occluded_texture_matrices, get_texture_matrices
 
 
 # Score names as written to the cache metadata; 'pairwise' keeps the wording of the caches
@@ -62,22 +63,11 @@ def patch_positions(size, patch, stride):
     return starts
 
 
-def _init_worker(feature_configs):
-    _WORKER['configs'] = feature_configs
-    torch.set_num_threads(1)
-
-
-def _vector(args):
-    """The model input of one (occluded) image: its texture matrices, flattened and
-    concatenated in configuration order -- RadiomicMatricesVectorizer.transform."""
-    image, box = args
-    mask = None
-    if box is not None:
-        y, x, p = box
-        mask = np.zeros(image.shape, dtype=np.uint8)
-        mask[y:y + p, x:x + p] = 1
-    matrices = get_texture_matrices(image, _WORKER['configs'], mask=mask)
-    return np.concatenate([np.asarray(m, dtype='float32').ravel() for m in matrices])
+def _flatten(matrices):
+    """Model inputs: per copy, its texture matrices flattened and concatenated in
+    configuration order -- RadiomicMatricesVectorizer.transform. `matrices` is one
+    (K, rows, cols) array per configuration; returns (K, D) float32."""
+    return np.concatenate([np.asarray(m, dtype='float32').reshape(len(m), -1) for m in matrices], axis=1)
 
 
 class OcclusionExplainer:
@@ -90,29 +80,21 @@ class OcclusionExplainer:
         self.feature_configs = feature_configs
         self.device = device
         self.patch, self.stride = int(patch), int(stride)
-        self.workers = max(1, int(workers))
+        self.workers = max(1, int(workers))      # radiomics_rs threads for the occluded copies
         self.batch_size = int(batch_size)
-        self._pool = None
+        self._prefetch = None
         self._threads = None
 
     def __enter__(self):
         self._threads = torch.get_num_threads()
         torch.set_num_threads(1)
-        if self.workers > 1:
-            # fork: the workers only run the CPU texture extraction (never CUDA), and a
-            # forked worker does not re-import the CLI script as spawn would.
-            method = 'fork' if 'fork' in mp.get_all_start_methods() else 'spawn'
-            self._pool = mp.get_context(method).Pool(
-                self.workers, initializer=_init_worker, initargs=(self.feature_configs,))
-        else:
-            _WORKER['configs'] = self.feature_configs
+        self._prefetch = ThreadPoolExecutor(max_workers=1)     # radiomics_rs releases the GIL
         return self
 
     def __exit__(self, *exc):
-        if self._pool is not None:
-            self._pool.close()
-            self._pool.join()
-            self._pool = None
+        if self._prefetch is not None:
+            self._prefetch.shutdown(wait=True)
+            self._prefetch = None
         torch.set_num_threads(self._threads)
 
     def boxes(self, image):
@@ -122,30 +104,41 @@ class OcclusionExplainer:
                 for x in patch_positions(image.shape[1], self.patch, self.stride)
                 if tissue[y:y + self.patch, x:x + self.patch].any()]
 
-    def _submit(self, image):
-        """Start the extraction of the intact image and all its occluded copies; returns
-        (boxes, handle) where handle.get() gives the input vectors."""
-        image = np.asarray(image)
-        boxes = self.boxes(image)
-        items = [(image, None)] + [(image, b) for b in boxes]
-        if self._pool is None:
-            vectors = [_vector(i) for i in items]
-            return boxes, type('Done', (), {'get': lambda self: vectors})()
-        chunk = max(1, len(items) // (4 * self.workers))
-        return boxes, self._pool.map_async(_vector, items, chunksize=chunk)
+    def _intact_vector(self, image):
+        return _flatten([np.asarray(m)[None] for m in get_texture_matrices(image, self.feature_configs)])
+
+    def _copy_vectors(self, image, boxes):
+        """(len(boxes), D) model inputs of the occluded copies; boxes are (y, x, p)."""
+        bounds = np.array([(y, min(y + p, image.shape[0]) - 1, x, min(x + p, image.shape[1]) - 1)
+                           for y, x, p in boxes], dtype=np.int64).reshape(-1, 4)
+        return _flatten(get_occluded_texture_matrices(image, self.feature_configs, bounds, threads=self.workers))
 
     @torch.no_grad()
     def _logits(self, vectors):
-        vectors = np.stack(vectors)
         out = []
         for start in range(0, len(vectors), self.batch_size):
-            batch = torch.from_numpy(vectors[start:start + self.batch_size]).to(self.device)
+            batch = torch.from_numpy(np.ascontiguousarray(vectors[start:start + self.batch_size])).to(self.device)
             out.append(self.wrapped_mlp(batch).float().cpu())
         return torch.cat(out).numpy()
 
-    def _map(self, image, boxes, vectors, predicted):
+    def _all_logits(self, image, boxes):
+        """Logits of the intact image (row 0) and of every occluded copy, in box order."""
         image = np.asarray(image)
-        logits = self._logits(vectors)
+        chunks = [boxes[i:i + self.batch_size] for i in range(0, len(boxes), self.batch_size)]
+        prefetch = self._prefetch or ThreadPoolExecutor(max_workers=1)     # outside `with`: one per call
+        pending = prefetch.submit(self._copy_vectors, image, chunks[0]) if chunks else None
+        logits = [self._logits(self._intact_vector(image))]
+        for i in range(len(chunks)):
+            vectors = pending.result()
+            if i + 1 < len(chunks):
+                pending = prefetch.submit(self._copy_vectors, image, chunks[i + 1])     # extracts while this one is scored
+            logits.append(self._logits(vectors))
+        if prefetch is not self._prefetch:
+            prefetch.shutdown()
+        return np.concatenate(logits)
+
+    def _map(self, image, boxes, logits, predicted):
+        image = np.asarray(image)
         c = int(predicted)
         others = np.delete(np.arange(logits.shape[1]), c)
         if self.target == 'logit':
@@ -168,19 +161,13 @@ class OcclusionExplainer:
         return result.astype('float32')
 
     def explain_one(self, image, predicted):
-        boxes, handle = self._submit(image)
-        return self._map(image, boxes, handle.get(), predicted)
+        image = np.asarray(image)
+        boxes = self.boxes(image)
+        return self._map(image, boxes, self._all_logits(image, boxes), predicted)
 
     def explain(self, images, predicted_labels, description='Occlusion maps'):
         predicted_labels = np.asarray(predicted_labels).reshape(-1)
         if len(images) == 0:
             return np.zeros((0,) + tuple(np.asarray(images).shape[1:]), dtype='float32')
-        maps = []
-        pending = self._submit(images[0])
-        for i in tqdm(range(len(images)), desc=description):
-            boxes, handle = pending
-            vectors = handle.get()
-            if i + 1 < len(images):
-                pending = self._submit(images[i + 1])      # extracts while this one is scored
-            maps.append(self._map(images[i], boxes, vectors, predicted_labels[i]))
-        return np.stack(maps)
+        return np.stack([self.explain_one(images[i], predicted_labels[i])
+                         for i in tqdm(range(len(images)), desc=description)])

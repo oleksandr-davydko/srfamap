@@ -62,8 +62,16 @@ class RadiomicsMLPExplanationWrapper(torch.nn.Module):
             self.layer_offsets.append(offset)
             offset += get_feature_number(method)
             layer_id += 1
+        # config.isolate_feature: only one global feature follows the input matrices -- that
+        # index, or with 'rank1' the explained image's own rank-1 feature, which the caller
+        # passes to set_isolation_context -- and the others are read from
+        # ``isolation_context`` (that image's own standardised features), so no gradient
+        # reaches any other feature.
+        self.isolate_feature = config.isolate_feature
+        self.isolation_context = None
+        self.isolation_index = None
 
-    def forward(self, texture_matrices):
+    def standardised_features(self, texture_matrices):
         if texture_matrices.dim() == 1:
             texture_matrices = texture_matrices.unsqueeze(0)
         features = []
@@ -75,6 +83,38 @@ class RadiomicsMLPExplanationWrapper(torch.nn.Module):
         features = torch.cat(features, dim=1)
         features -= self.mean
         features /= self.std
+        return features
+
+    def set_isolation_context(self, texture_matrices, index=None):
+        """Hold every feature but one at the values of this one image (vectorised matrices,
+        one row): ``isolate_feature`` when it is an index, else ``index`` (required with
+        'rank1'). None matrices clear it. No-op when isolation is off. Returns the image's
+        standardised features (or None)."""
+        if self.isolate_feature is None or texture_matrices is None:
+            self.isolation_context = self.isolation_index = None
+            return None
+        if texture_matrices.dim() == 2 and texture_matrices.shape[0] != 1:
+            raise ValueError(f'isolate_feature needs one image per attribution batch; got '
+                             f'{texture_matrices.shape[0]}')
+        if self.isolate_feature == 'rank1':
+            if index is None:
+                raise ValueError("isolate_feature 'rank1' needs the image's feature index")
+        else:
+            index = self.isolate_feature
+        with torch.no_grad():
+            self.isolation_context = self.standardised_features(texture_matrices).detach()
+        self.isolation_index = int(index)
+        return self.isolation_context
+
+    def forward(self, texture_matrices):
+        features = self.standardised_features(texture_matrices)
+        if self.isolate_feature is not None:
+            if self.isolation_context is None:
+                raise RuntimeError('isolate_feature is set but no isolation context: call '
+                                   'set_isolation_context with the explained image first')
+            keep = torch.zeros(features.shape[1], dtype=torch.bool, device=features.device)
+            keep[self.isolation_index] = True
+            features = torch.where(keep, features, self.isolation_context.expand_as(features))
         return self.model(features)
 
 

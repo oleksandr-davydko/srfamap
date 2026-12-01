@@ -12,6 +12,7 @@ from radiomics_saliency.pipeline import driver
 def test_predict_writes_one_row_per_test_image(tmp_path, monkeypatch):
     predictions = {'train': [0, 1, 1], 'dev': [1], 'test': [1, 0, 0, 1]}
     trainer = SimpleNamespace(
+        train_indices=np.arange(3), val_indices=np.arange(3, 4),
         eval_model_by_indices=lambda idx: (predictions['train'] if len(idx) == 3 else predictions['dev'], {}, ''),
         eval_test_model=lambda: (predictions['test'], {}, ''))
     calls = []

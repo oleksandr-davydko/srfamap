@@ -16,9 +16,11 @@ import pandas as pd
 from radiomics_saliency.pipeline import router
 from radiomics_saliency.steps import features as features_step
 from radiomics_saliency.steps import occlusion as occlusion_step
+from radiomics_saliency import config
+from radiomics_saliency.steps import randomization as randomization_step
 from radiomics_saliency.steps import rfam as rfam_step
 from radiomics_saliency.steps import saliency as saliency_step
-from radiomics_saliency.engines.rfam_engine import EXTRA_SELECTIONS, parse_activation_rank
+from radiomics_saliency.engines.rfam_engine import EXTRA_SELECTIONS, check_rank_cache, parse_activation_rank
 from radiomics_saliency.steps.roar_kar_core import VALID_ROAR_SIGNS
 from radiomics_saliency.steps.saliency import _load_cached_saliency_maps
 
@@ -53,6 +55,13 @@ def _ranking_source(model_path, roar_map, activation_rank, saliency_maps, rfam_m
     return paths, maps
 
 
+def _resolve_random_weights(model_path):
+    """Sets config.random_weights_seed for this split (None unless --randomize-weights) before
+    any map is written or read, so the saliency meta stamp and its check see the split's seed."""
+    config.random_weights_seed = randomization_step.weight_seed(model_path)
+    return config.random_weights_seed
+
+
 def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarray,
                  indices_dev: np.ndarray, test_images: np.ndarray, test_labels: np.ndarray,
                  device, model_path: str, **kwargs):
@@ -61,6 +70,7 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
     image_max_width = images.shape[1]
 
     test_ids = kwargs.pop('test_ids', None)
+    groups = kwargs.pop('groups', None)
     run_saliency = kwargs.pop('run_saliency', True)
     run_roar = kwargs.pop('run_roar', True)
     roar_sign = kwargs.pop('roar_sign', 'postop')
@@ -95,6 +105,11 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
 
     # Step 2: train the base model (or reuse the cached one in ROAR-only mode).
     skip_base_training = bool(kwargs['skip_training']) or roar_only
+    random_seed_weights = _resolve_random_weights(model_path)
+    if random_seed_weights is not None and not (skip_base_training and roar_map == 'saliency' and not run_metrics):
+        raise ValueError('--randomize-weights builds SRFAMap maps from a trained model and ranks KAR/ROAR '
+                         'on them: it needs the cached model (--skiptraining or --roar-only), '
+                         '--roar-map saliency and --skip-metrics; it never trains.')
     if roar_only:
         base_weights_path = f'{model_path}/weights.pth'
         if not os.path.exists(base_weights_path):
@@ -109,8 +124,11 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
         indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
         device=device, model_path=model_path, extraction_parameters=extraction_parameters,
         unique_labels=unique_labels, skip_training=skip_base_training,
-        model_type_name=kwargs['model_type_name'], train_attempt=train_attempt)
+        model_type_name=kwargs['model_type_name'], train_attempt=train_attempt,
+        groups=groups, fold_seed=random_seed)
     feature_count = model_features.shape[1]
+    # A model trained on folds has the winner's rows, not the ones this call passed in.
+    indices_train, indices_dev = model_trainer.train_indices, model_trainer.val_indices
 
     if not (run_saliency or run_roar or run_metrics):
         print('Skipping saliency generation, ROAR, and metrics steps as requested.')
@@ -125,11 +143,14 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
 
     saliency_map_generator = saliency_step.build_generator(
         model, extraction_parameters, m, s, device, images[indices_train],
-        computes_attributions=computes_attributions, **kwargs)
+        computes_attributions=computes_attributions, labels_train=labels[indices_train], **kwargs)
 
     predicted_labels_train, _, _ = model_trainer.eval_model_by_indices(indices_train)
     predicted_labels_dev, _, _ = model_trainer.eval_model_by_indices(indices_dev)
     predicted_labels_test, _, _ = model_trainer.eval_test_model()
+    if random_seed_weights is not None and run_saliency:
+        # after the trained model's predictions: the random model explains the trained labels
+        randomization_step.apply_random_weights(model, model_trainer, model_path, random_seed_weights)
 
     # Per-feature medians of the standardised training features. RFAM generation and
     # the metrics step both need them, so they are computed once here.
@@ -180,7 +201,7 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
             roar_sign=roar_sign, roar_percent=roar_percent, roar_invert=roar_invert,
             roar_map=roar_map, activation_rank=activation_rank, random_seed=random_seed,
             skip_training=kwargs['skip_training'], model_type_name=kwargs['model_type_name'],
-            roar_only=roar_only, train_attempt=train_attempt,
+            roar_only=roar_only, train_attempt=train_attempt, groups=groups,
             predicted_labels={'train': predicted_labels_train, 'dev': predicted_labels_dev,
                               'test': predicted_labels_test})
 
@@ -194,6 +215,11 @@ def run_pipeline(images: np.ndarray, labels: np.ndarray, indices_train: np.ndarr
         predicted_labels_test=predicted_labels_test, test_features=test_features,
         medians=medians, saliency_map_generator=saliency_map_generator,
         extraction_parameters=extraction_parameters, model_path=model_path)
+    # The 'metrics' step scores the RFAMs only since 2026-11-08; the SRFAMap gets its own file.
+    router.dispatch(
+        'metrics_srfamap', test_images=test_images, test_ids=test_ids, test_saliency_maps=test_maps,
+        predicted_labels_test=predicted_labels_test, saliency_map_generator=saliency_map_generator,
+        model_path=model_path)
 
 
 def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
@@ -209,6 +235,7 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
     never retrained, regardless of the caller's --skiptraining flag.
     """
     _validate_square(images, test_images)
+    groups = kwargs.pop('groups', None)
     extraction_parameters = features_step.build_extraction_parameters(images.shape[1])
     if step_name == 'features':
         return extraction_parameters
@@ -223,8 +250,14 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
             device=device, model_path=model_path, extraction_parameters=extraction_parameters,
             unique_labels=unique_labels, skip_training=bool(kwargs.get('skip_training', False)),
             model_type_name=kwargs['model_type_name'],
-            train_attempt=int(kwargs.get('train_attempt', 0)))
+            train_attempt=int(kwargs.get('train_attempt', 0)),
+            groups=groups, fold_seed=int(kwargs.get('random_seed', 0)))
 
+    random_seed_weights = _resolve_random_weights(model_path)
+    if random_seed_weights is not None and step_name != 'saliency':
+        # the RFAM, occlusion and metrics caches carry no random-weight stamp, and the
+        # randomization step compares against the trained maps
+        raise ValueError(f'--randomize-weights runs with --step saliency only; got --step {step_name}.')
     model, model_trainer, model_features, test_features, m, s = router.dispatch(
         'train', images=images, labels=labels, indices_train=indices_train,
         indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
@@ -232,6 +265,8 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
         unique_labels=unique_labels, skip_training=True,
         model_type_name=kwargs['model_type_name'])
     feature_count = model_features.shape[1]
+    # A model trained on folds has the winner's rows, not the ones this call passed in.
+    indices_train, indices_dev = model_trainer.train_indices, model_trainer.val_indices
     predicted_labels_train, _, _ = model_trainer.eval_model_by_indices(indices_train)
     predicted_labels_dev, _, _ = model_trainer.eval_model_by_indices(indices_dev)
     predicted_labels_test, _, _ = model_trainer.eval_test_model()
@@ -246,10 +281,22 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
         rows.to_csv(f'{model_path}/test_predictions.csv', index=False)
         print(f'wrote {model_path}/test_predictions.csv ({len(rows)} test images)')
         return rows
+    if random_seed_weights is not None:
+        # after the trained model's predictions: the random model explains the trained labels
+        randomization_step.apply_random_weights(model, model_trainer, model_path, random_seed_weights)
     medians, _ = model_features[indices_train].median(dim=0)
     saliency_map_generator = saliency_step.build_generator(
         model, extraction_parameters, m, s, device, images[indices_train],
-        computes_attributions=(step_name in ('saliency', 'rfam', 'metrics')), **kwargs)
+        computes_attributions=(step_name in ('saliency', 'rfam', 'metrics', 'randomization')),
+        labels_train=labels[indices_train], **kwargs)
+
+    if step_name == 'randomization':
+        return router.dispatch(
+            'randomization', images_test=test_images, predicted_labels_test=predicted_labels_test,
+            saliency_map_generator=saliency_map_generator, model_trainer=model_trainer, model_path=model_path,
+            randomization_seed=kwargs.get('randomization_seed', 0), randomization_dir=kwargs.get('randomization_dir'),
+            saliency_batch_size=kwargs.get('saliency_batch_size', 4),
+            saliency_n_steps=kwargs.get('saliency_n_steps', 32))
 
     if step_name == 'occlusion':
         return router.dispatch(
@@ -290,7 +337,7 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
 
     if step_name == 'metrics':
         # --activation-rank neg/zero: metrics of that control feature's RFAM only
-        # (faithfulness_<variant>_<control>.csv); otherwise SMM + AMM1-3 as always.
+        # (faithfulness_<variant>_<control>.csv); otherwise AMM1-3 (faithfulness_<variant>.csv).
         control = parse_activation_rank(kwargs.get('activation_rank', 1))
         if control in EXTRA_SELECTIONS:
             control_test_maps = router.dispatch(
@@ -310,6 +357,13 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
                 saliency_map_generator=saliency_map_generator,
                 extraction_parameters=extraction_parameters, model_path=model_path,
                 selections=(control,))
+        if kwargs.get('srfamap_metrics_only', False):
+            return router.dispatch(
+                'metrics_srfamap', test_images=test_images, test_ids=kwargs.get('test_ids'),
+                test_saliency_maps=_load_cached_saliency_maps(
+                    f'{model_path}/maps/test_saliency_raw.npy', 'Test saliency maps'),
+                predicted_labels_test=predicted_labels_test,
+                saliency_map_generator=saliency_map_generator, model_path=model_path)
         rfam_test_maps = router.dispatch(
             'rfam', images_train=images[indices_train], images_dev=images[indices_dev],
             images_test=test_images, features_train=model_features[indices_train],
@@ -319,11 +373,11 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
             saliency_map_generator=saliency_map_generator, model_path=model_path,
             ranks_train=set(), ranks_dev=set(), ranks_test={1, 2, 3},
             ids_test=kwargs.get('test_ids'))['test']
-        test_saliency_maps = _load_cached_saliency_maps(
-            f'{model_path}/maps/test_saliency_raw.npy', 'Test saliency maps')
+        # RFAM ranks 1-3 only (2026-11-08); the SRFAMap's metrics are their own job
+        # (--srfamap-metrics-only, faithfulness_smm.csv).
         return router.dispatch(
             'metrics', test_images=test_images, test_labels=test_labels,
-            test_ids=kwargs.get('test_ids'), test_saliency_maps=test_saliency_maps,
+            test_ids=kwargs.get('test_ids'), test_saliency_maps=None,
             rfam_test_maps=rfam_test_maps, predicted_labels_test=predicted_labels_test,
             test_features=test_features, medians=medians,
             saliency_map_generator=saliency_map_generator,
@@ -347,6 +401,9 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
         else:
             ranking_map_paths = {s: rfam_step.rank_file_path(model_path, s, activation_rank)
                                  for s in ('train', 'dev', 'test')}
+            for path in ranking_map_paths.values():
+                if os.path.exists(path):
+                    check_rank_cache(path)
         return router.dispatch(
             step_name, images=images, labels=labels, indices_train=indices_train,
             indices_dev=indices_dev, test_images=test_images, test_labels=test_labels,
@@ -357,7 +414,7 @@ def run_single_step(step_name: str, images: np.ndarray, labels: np.ndarray,
             roar_map=roar_map, activation_rank=activation_rank,
             random_seed=int(kwargs.get('random_seed', 0)), skip_training=True,
             model_type_name=kwargs['model_type_name'], roar_only=True,
-            train_attempt=int(kwargs.get('train_attempt', 0)),
+            train_attempt=int(kwargs.get('train_attempt', 0)), groups=groups,
             predicted_labels={'train': predicted_labels_train, 'dev': predicted_labels_dev,
                               'test': predicted_labels_test})
 

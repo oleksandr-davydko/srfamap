@@ -1,4 +1,7 @@
+import os
+
 import scipy
+from scipy import ndimage
 import numpy as np
 from skimage.io import imread
 from skimage.util import img_as_ubyte
@@ -181,7 +184,10 @@ SHORTCUT_DATASETS = {
     'liver_fatty_masked_shortcut16': ('16', None),
     # 2026-11-02: "1" on fatty images only, healthy images unmarked
     'liver_fatty_masked_shortcut16fatty1': ('16', {1: 0}),
+    # 2026-11-06: the same, with the glyph in the background outside the liver
+    'liver_fatty_masked_shortcut16fatty1out': ('16', {1: 0}),
 }
+SHORTCUT_OUTSIDE = ('liver_fatty_masked_shortcut16fatty1out',)   # glyph off the tissue
 
 # Datasets whose held-out test set is drawn by build_single_heldout_test_set, so that
 # heldout_seed changes it. Every other dataset ships its own test split and ignores it.
@@ -195,20 +201,31 @@ def heldout_is_drawn(dataset_name: str, pool_splits: bool = False) -> bool:
 
 
 def load_dataset_with_heldout_test(dataset_name: str, data_path: str,
-                                   heldout_seed: int = 0, pool_splits: bool = False):
+                                   heldout_seed: int = 0, pool_splits: bool = False,
+                                   pool_subsample: int = 0, pool_balance: bool = False):
     """Split a dataset into a held-out test set and a train/dev pool.
 
     ``heldout_seed`` selects WHICH images are held out; 0 reproduces the single fixed
     test set used by every run so far. ``pool_splits`` applies only to datasets that
-    ship their own test split (currently PneumoniaMNIST): it merges that split back in
-    before drawing, so the held-out set comes from the same distribution as training.
+    ship their own test split (PneumoniaMNIST, BloodMNIST; ``_POOLS``): it merges that
+    split back in before drawing, so the held-out set comes from the same distribution as
+    training and, with --resample-heldout, is redrawn per split like every drawn dataset.
     It is mutually exclusive with --official-splits, which needs the shipped division
     left intact.
+
+    ``pool_subsample`` (with ``pool_splits``): cut the pool to that many images ONCE, with
+    a fixed seed (``subsample_pool_indices``), before the held-out draw, so every split
+    draws its held-out set from the same images. subsample_loaded_dataset instead cuts
+    after the split, which keeps a shipped test set's proportion but, on a pool redrawn
+    per split, would give every split different images.
     """
-    if pool_splits and dataset_name != 'medmnist_pneumonia':
+    if pool_splits and dataset_name not in _POOLS:
         raise ValueError(f'pool_splits is not defined for dataset {dataset_name}')
     if pool_splits:
-        images, labels = load_medmnist_pneumonia_pool()
+        images, labels = _POOLS[dataset_name]()
+        if pool_subsample:
+            keep = subsample_pool_indices(labels, pool_subsample, balance=pool_balance)
+            images, labels = images[keep], labels[keep]
         return build_single_heldout_test_set(images, labels, random_state=heldout_seed)
     return _load_dataset_with_shipped_test(dataset_name, data_path, heldout_seed)
 
@@ -232,7 +249,8 @@ def _load_dataset_with_shipped_test(dataset_name: str, data_path: str,
     elif dataset_name in SHORTCUT_DATASETS:
         images, labels, groups = load_liver_masked(data_path)
         glyph, marks = SHORTCUT_DATASETS[dataset_name]
-        images, _ = plant_shortcut(images, labels, glyph=glyph, marks=marks)
+        images, _ = plant_shortcut(images, labels, glyph=glyph, marks=marks,
+                                   outside=dataset_name in SHORTCUT_OUTSIDE)
         return build_single_heldout_test_set(images, labels, random_state=heldout_seed,
                                              groups=groups)
     elif dataset_name == 'kermany_pneumonia':
@@ -284,10 +302,16 @@ def load_data(data_path: str):
     groups = np.asarray(patient_label).reshape(-1)
     return images, labels, groups
     
+LIVER_MASK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'liver_mask.png')
+
+
 def load_liver_masked(data_path: str):
+    """liver_fatty frames multiplied by the fixed 256x256 liver ROI mask: <data_path>/mask.png
+    if present, else the copy shipped with the repository (data/liver_mask.png)."""
     file_name = f'{data_path}/liver.mat'
     mat = scipy.io.loadmat(file_name)
-    mask = img_as_ubyte(imread(f'{data_path}/mask.png'))
+    mask_path = f'{data_path}/mask.png'
+    mask = img_as_ubyte(imread(mask_path if os.path.exists(mask_path) else LIVER_MASK))
     mask[mask > 0] = 1
     images = []
     labels = []
@@ -400,12 +424,16 @@ SHORTCUT_GLYPHS['16'] = {label: np.kron(np.array([[ch == '#' for ch in row] for 
                                         np.ones((2, 2), dtype=bool))
                          for label, rows in _GLYPHS_8.items()}
 SHORTCUT_VALUE = 233     # above every liver_masked pixel (max 203), so it marks the glyph alone
+# Clear pixels between an outside glyph and the tissue: the widest texture neighbourhood
+# (GLDM delta 5), so no matrix cell pairs a glyph pixel with a liver pixel.
+SHORTCUT_GAP = 5
 
 
 def plant_shortcut(images: np.ndarray, labels: np.ndarray, glyph: str = '4', seed: int = 0,
-                   marks: dict = None):
+                   marks: dict = None, outside: bool = False):
     """Stamp each image's class glyph (set SHORTCUT_GLYPHS[glyph]) at a random window of the
-    glyph's size lying wholly on non-zero pixels.
+    glyph's size lying wholly on non-zero pixels, or with ``outside`` wholly on background,
+    at least SHORTCUT_GAP pixels from any non-zero pixel.
 
     ``marks`` maps a label to the glyph planted on its images (labels not in it stay
     unmarked); the default plants each label's own glyph. A window is drawn for every image
@@ -423,11 +451,13 @@ def plant_shortcut(images: np.ndarray, labels: np.ndarray, glyph: str = '4', see
     rng = np.random.default_rng(seed)
     corners = np.zeros((images.shape[0], 2), dtype=np.int64)
     for i, (image, label) in enumerate(zip(images, labels.reshape(-1))):
-        # windows whose pixels are all non-zero, via a 2-D prefix sum of the zero map
-        zero = np.pad((image == 0).astype(np.int64), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
-        zeros_in_window = (zero[size:, size:] - zero[:-size, size:]
-                           - zero[size:, :-size] + zero[:-size, :-size])
-        rows, cols = np.nonzero(zeros_in_window == 0)
+        # windows free of forbidden pixels, via a 2-D prefix sum of the forbidden map
+        forbidden = (ndimage.binary_dilation(image > 0, np.ones((3, 3)), iterations=SHORTCUT_GAP)
+                     if outside else image == 0)
+        hits = np.pad(forbidden.astype(np.int64), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        hits_in_window = (hits[size:, size:] - hits[:-size, size:]
+                          - hits[size:, :-size] + hits[:-size, :-size])
+        rows, cols = np.nonzero(hits_in_window == 0)
         k = rng.integers(rows.size)
         r, c = rows[k], cols[k]
         if int(label) in marks:
@@ -471,6 +501,47 @@ def load_medmnist_pneumonia_pool():
         labels = np.concatenate([d.labels for d in splits], axis=0)
         _PNEUMONIA_POOL = (images, labels)
     return _PNEUMONIA_POOL
+
+
+_BLOOD_POOL = None
+
+
+def load_medmnist_blood_pool():
+    """All BloodMNIST images (train, val and test, 17,092) as one grayscale pool, converted
+    as load_medmnist_blood does. Pooled since 2026-11-08 (user decision) so the held-out
+    set is redrawn per split as for the other datasets; until then every bloodmnist split
+    tested on one class-balanced sample of the shipped test split. Memoised."""
+    global _BLOOD_POOL
+    if _BLOOD_POOL is None:
+        splits = [BloodMNIST(split=name, size=64, download=True) for name in ('train', 'val', 'test')]
+        rgb = np.concatenate([d.imgs for d in splits], axis=0)
+        labels = np.concatenate([d.labels for d in splits], axis=0)
+        images = np.zeros(shape=rgb.shape[:-1])
+        for i in range(len(rgb)):
+            images[i] = img_as_ubyte(rgb2gray(rgb[i]))
+        _BLOOD_POOL = (images, labels)
+    return _BLOOD_POOL
+
+
+def subsample_pool_indices(labels, total: int, balance: bool = False, random_state: int = 0):
+    """Sorted indices of ``total`` images of a pool, with a fixed seed: an equal number per
+    class (``balance``; a class with fewer contributes all it has) or stratified."""
+    flat = np.asarray(labels).reshape(-1)
+    indices = np.arange(flat.size)
+    if total >= flat.size and not balance:
+        return indices
+    if balance:
+        rng = np.random.default_rng(random_state)
+        classes = np.unique(flat)
+        per_class = max(1, total // len(classes))
+        return np.sort(np.concatenate([rng.choice(indices[flat == c], size=min(per_class, int((flat == c).sum())),
+                                                  replace=False) for c in classes]))
+    chosen, _ = train_test_split(indices, train_size=total, random_state=random_state, stratify=flat)
+    return np.sort(chosen)
+
+
+# Datasets whose shipped splits --pool-splits merges into one pool before the held-out draw.
+_POOLS = {'medmnist_pneumonia': load_medmnist_pneumonia_pool, 'medmnist_blood': load_medmnist_blood_pool}
 
 
 def load_medmnist_pneumonia():

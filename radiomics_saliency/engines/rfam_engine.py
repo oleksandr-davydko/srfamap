@@ -21,6 +21,7 @@ and IG machinery, so splitting it out would need cross-file ``self`` access for 
 This module holds only the module-level per-rank caching orchestration.
 """
 import csv
+import json
 import os
 import time
 
@@ -28,7 +29,9 @@ import numpy as np
 from tqdm import tqdm
 
 from radiomics_saliency import config
-from radiomics_saliency.engines.saliency_engine import FEATURE_SELECTIONS, SaliencyMapGenerator
+from radiomics_saliency.engines import rfam_store
+from radiomics_saliency.engines.rfam_store import RfamStore
+from radiomics_saliency.engines.saliency_engine import FEATURE_SELECTIONS, SaliencyMapGenerator, global_feature_table
 from radiomics_saliency.timing import report
 
 # Highest feature rank an activation map may be built for. The metrics step wants the
@@ -136,6 +139,125 @@ def rank_file_path(model_path: str, split: str, rank: int) -> str:
     return f'{model_path}/maps/{split}_activation_{selection_label(parse_activation_rank(rank))}{tag}_{kind}.npy'
 
 
+LEGACY_IG_STEPS = 5     # the feature-ranking IG of every RFAM cache built before 2026-11-08
+
+
+def rank_meta_path(path: str) -> str:
+    """Sidecar of a rank cache recording how its features were picked."""
+    return f'{path[:-len(".npy")]}_meta.json'
+
+
+def rank_settings() -> dict:
+    return {'activation_ig_steps': int(config.activation_ig_steps)}
+
+
+def check_rank_cache(path: str):
+    """Refuse a rank cache whose features were ranked with other IG steps than configured:
+    the same name would otherwise hand back maps of differently chosen features. A cache
+    without a sidecar is a pre-2026-11-08 one, ranked with LEGACY_IG_STEPS."""
+    meta = rank_meta_path(path)
+    found = json.load(open(meta)) if os.path.exists(meta) else {}
+    steps = found.get('activation_ig_steps', LEGACY_IG_STEPS)
+    if steps != config.activation_ig_steps:
+        raise RuntimeError(f'{path} was built with activation_ig_steps {steps}, but the run is configured '
+                           f'for {config.activation_ig_steps}; move it aside to rebuild it.')
+    return found
+
+
+def pack_binary(maps):
+    """(N, H, W) maps that are all 0 or 1 (Vuong RFAMs) as packed bits along W -- one bit per
+    pixel, 1/32 of the float32 array -- or None when the maps are not binary."""
+    maps = np.asarray(maps)
+    if maps.ndim != 3 or not ((maps == 0) | (maps == 1)).all():
+        return None
+    return np.packbits(maps.astype(bool), axis=-1)
+
+
+def unpack_binary(packed, shape):
+    return np.unpackbits(np.asarray(packed, dtype='uint8'), axis=-1, count=int(shape[-1])).reshape(shape).astype('float32')
+
+
+def load_rank_cache(path: str) -> np.ndarray:
+    """A rank cache as its (N, H, W) float32 maps: the array itself, a binary cache stored as
+    packed bits (format 'packbits'), or, for a cache written with config.rfam_store, the maps
+    its references name in the tree's store."""
+    meta = check_rank_cache(path)
+    if meta.get('format') == 'packbits':
+        return unpack_binary(np.load(path), meta['shape'])
+    if meta.get('format') != 'store_ref':
+        return np.load(path).astype('float32')
+    store = RfamStore(meta['store'])
+    indices = np.load(path)
+    thresholds = meta.get('thresholds')     # Vuong: the split's threshold of each row's feature
+    maps = []
+    for row, (key, index) in enumerate(zip(meta['keys'], indices)):
+        image_map = store.get(key, int(index))
+        if image_map is None:
+            raise RuntimeError(f'{path} references feature {int(index)} of image {key}, which the store '
+                               f'{meta["store"]} lacks')
+        maps.append(image_map if thresholds is None else rfam_store.binarize(image_map, thresholds[row]))
+    return np.stack(maps).astype('float32')
+
+
+def _write_rank_cache(path: str, data, meta: dict):
+    """Several processes can reach a missing cache together (the strategy drivers run
+    concurrently against one archive). Writing through per-process temporaries and renaming
+    makes the loser of that race overwrite with identical content instead of leaving a
+    half-written file for the others to read; the sidecar lands before the cache."""
+    temp_path = f'{path}.{os.getpid()}.tmp.npy'
+    np.save(temp_path, data)
+    with open(f'{temp_path}.json', 'w') as f:
+        json.dump(meta, f)
+    os.replace(f'{temp_path}.json', rank_meta_path(path))
+    os.replace(temp_path, path)
+
+
+def store_map(saliency_map_generator, image, index, medians=None):
+    """The model-independent map the store keeps for (image, feature ``index``): the
+    sliding-window map without threshold (NaN/inf as 0), or Vuong's raw patch feature map
+    (NaN outside the ROI; the split's threshold is applied on loading, rfam_store.binarize)."""
+    if rfam_store.thresholded():
+        return saliency_map_generator.vuong_patch_map(image, index)
+    return np.nan_to_num(np.asarray(saliency_map_generator.activation_maps_of(image, [index], medians)[0][0],
+                                    dtype='float32'), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _store_maps(images, image_features, predicted_labels, medians, saliency_map_generator,
+                model_path, selections, description):
+    """Every image's maps of ``selections`` from the tree's store (rfam_store), building and
+    adding only those it lacks. Returns (maps per image, global feature indices per image,
+    image keys, store directory, thresholds per image or None). For Vuong the returned maps
+    are the split's binary maps and the thresholds the split's per-feature medians."""
+    rfam_store.check_variant()
+    directory = rfam_store.store_dir(model_path, rfam_variant())
+    store = RfamStore(directory)
+    thresholded = rfam_store.thresholded()
+    all_maps, all_indices, keys, all_thresholds = [], [], [], []
+    built = 0
+    for i, image in enumerate(tqdm(images, desc=description)):
+        key = rfam_store.image_key(image)
+        indices = saliency_map_generator.rank_activation_features(
+            image_features[i], int(predicted_labels[i]), selections)
+        maps, thresholds = [], []
+        for index in indices:
+            image_map = store.get(key, index)
+            if image_map is None:
+                image_map = store_map(saliency_map_generator, image, index, medians)
+                rfam_store.write_extra(directory, key, index, image_map)
+                built += 1
+            if thresholded:
+                threshold = float(saliency_map_generator.activation_threshold(medians, index))
+                thresholds.append(threshold)
+                image_map = rfam_store.binarize(image_map, threshold)
+            maps.append(image_map)
+        all_maps.append(maps)
+        all_indices.append(indices)
+        all_thresholds.append(thresholds)
+        keys.append(key)
+    print(f'{description}: {len(images) * len(selections) - built} maps from the store, {built} built', flush=True)
+    return all_maps, all_indices, keys, directory, (all_thresholds if thresholded else None)
+
+
 def generate_and_cache_activation_ranks(images, image_features, predicted_labels, medians,
                                         saliency_map_generator: SaliencyMapGenerator,
                                         model_path, split, ranks, ids=None,
@@ -175,7 +297,7 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
     for r in ranks:
         path = rank_file_path(model_path, split, r)
         if os.path.exists(path):
-            cached = np.load(path)
+            cached = load_rank_cache(path)
             if cached.shape[0] != n_images:
                 raise ValueError(
                     f'{description} cache at {path} holds {cached.shape[0]} maps but '
@@ -215,7 +337,24 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
     per_rank_maps = {r: [] for r in missing}
     feature_name_rows = []
     started = time.perf_counter()
-    for i, image in enumerate(tqdm(images, desc=description)):
+    if config.rfam_store:
+        store_maps, store_indices, store_keys, directory, store_thresholds = _store_maps(
+            images, image_features, predicted_labels, medians, saliency_map_generator, model_path,
+            selections, description)
+        table = global_feature_table(saliency_map_generator.feature_configs)
+        for r in missing:
+            column = [int(indices[position[r]]) for indices in store_indices]
+            meta = dict(rank_settings(), format='store_ref', store=directory, keys=store_keys)
+            if store_thresholds is not None:
+                meta['thresholds'] = [t[position[r]] for t in store_thresholds]
+            _write_rank_cache(rank_file_path(model_path, split, r), np.asarray(column, dtype='int64'), meta)
+            if r in requested:
+                result[r] = np.stack([maps[position[r]] for maps in store_maps]).astype('float32')
+        feature_name_rows = [[f'{table[i][0]} {table[i][1]}' for i in indices] for indices in store_indices]
+        missing = []
+        report(f'rfam maps {split}', time.perf_counter() - started,
+               f'{n_images} images, ranks {sorted(per_rank_maps, key=str)}, store {directory}')
+    for i, image in enumerate(tqdm(images, desc=description) if missing else []):
         if missing_extra:
             maps, feature_names = saliency_map_generator.generate_activation_map(
                 image, image_features[i], medians, int(predicted_labels[i]), selections=selections)
@@ -225,8 +364,9 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
         for r in missing:
             per_rank_maps[r].append(np.asarray(maps[position[r]], dtype='float32'))
         feature_name_rows.append(feature_names)
-    report(f'rfam maps {split}', time.perf_counter() - started,
-           f'{n_images} images, ranks {missing}, {rfam_variant() or "legacy pyradiomics"}')
+    if missing:
+        report(f'rfam maps {split}', time.perf_counter() - started,
+               f'{n_images} images, ranks {missing}, {rfam_variant() or "legacy pyradiomics"}')
 
     for r in missing:
         arr = np.stack(per_rank_maps[r]).astype('float32')
@@ -235,14 +375,14 @@ def generate_and_cache_activation_ranks(images, image_features, predicted_labels
         # NaN sorts unpredictably in the selection ranking and would silently change how
         # many pixels each condition retains, so undefined is folded into unattributed.
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-        path = rank_file_path(model_path, split, r)
-        # Several processes can reach a missing cache together (the strategy drivers run
-        # concurrently against one archive). Writing through a per-process temporary and
-        # renaming makes the loser of that race overwrite with identical content instead
-        # of leaving a half-written file for the others to read.
-        temp_path = f'{path}.{os.getpid()}.tmp.npy'
-        np.save(temp_path, arr)
-        os.replace(temp_path, path)
+        # Vuong maps are binary: kept as packed bits (2026-11-09: float32 per-split Vuong
+        # caches took 0.4-0.6 GB a split; packed, 1/32 of that).
+        packed = pack_binary(arr) if config.activation_method == 'vuong' else None
+        if packed is None:
+            _write_rank_cache(rank_file_path(model_path, split, r), arr, rank_settings())
+        else:
+            _write_rank_cache(rank_file_path(model_path, split, r), packed,
+                              dict(rank_settings(), format='packbits', shape=list(arr.shape)))
         if r in requested:
             result[r] = arr
 

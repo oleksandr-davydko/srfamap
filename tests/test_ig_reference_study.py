@@ -1,23 +1,18 @@
-"""scripts/ig_reference_study.py statistics and scripts/run_ig_reference_study.py commands
+"""experiments/diagnostics/ig_reference_study.py statistics and run_ig_reference_study.py commands
 (review weakness 4, 2026-10-27)."""
-import importlib.util
+import importlib
 import os
 
 import numpy as np
 import pytest
 
-ROOT = os.path.join(os.path.dirname(__file__), '..')
-
 
 def load(name):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(ROOT, 'scripts', f'{name}.py'))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return importlib.import_module(name)
 
 
-study = load('ig_reference_study')
-runner = load('run_ig_reference_study')
+study = load('experiments.diagnostics.ig_reference_study')
+runner = load('experiments.diagnostics.run_ig_reference_study')
 
 
 def test_identical_maps_agree_fully_and_shuffled_ones_near_chance():
@@ -63,7 +58,7 @@ def test_runner_builds_a_maps_only_study_command_in_scratch(tmp_path):
         open(os.path.join(dst, f), 'w').close()
     cmd, src, out_dst = runner.study_command(pipeline, cfg, ds, 0, 3, scratch, '0,1', 10)
     assert out_dst == dst and src.startswith(str(tmp_path / 'src'))
-    assert cmd[1].endswith('ig_reference_study.py') and '--max-images' in cmd
+    assert cmd[1:3] == ['-m', 'experiments.diagnostics.ig_reference_study'] and '--max-images' in cmd
     rest = cmd[cmd.index('--') + 1:]
     assert rest[:2] == ['-b', '0'] and '--attribution-mode' in rest and 'logit' in rest
     assert rest[rest.index('-r') + 1] == os.path.dirname(dst)      # writes only to scratch

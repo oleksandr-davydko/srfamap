@@ -1,11 +1,7 @@
 """pipeline.py dataset key "full_positive" and its held stage 'fullpos' (2026-10-25)."""
-import importlib.util
 import os
 
-ROOT = os.path.join(os.path.dirname(__file__), '..')
-spec = importlib.util.spec_from_file_location('pipeline', os.path.join(ROOT, 'scripts', 'pipeline.py'))
-pipeline = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(pipeline)
+from experiments.common import pipeline  # noqa: E402
 
 VUONG = {'tag': 'vuong_p7', 'args': '--activation-method vuong', 'cache_kind': 'binary'}
 
@@ -116,6 +112,60 @@ def test_full_positive_shares_add_sliding_shares_for_the_rfam_variants_only(tmp_
     # SRFAMap, map and metrics jobs are those of the p100-only run
     assert [j.name for j in jobs if 'rfam' not in j.name] == [j.name for j in p100 if 'rfam' not in j.name]
     assert len({j.key for j in jobs}) == len(jobs)
+
+
+def test_full_positive_roar_adds_the_100_share_only_for_srfamap_and_the_rfam_variants(tmp_path):
+    STRATS = ('postop', 'random-control', 'least-attributed')
+    RANKS = (1, 2, 3, 'neg', 'zero')
+    fp = {'strategies': list(STRATS), 'rfam_variants': [VUONG], 'ranks': list(RANKS), 'shares': [100, 10]}
+    kar = [j for j in pipeline.build_jobs(ds(tmp_path, full_positive=fp), {}) if j.stage == 'fullpos']
+    assert not any(j.name.startswith('retrained_') for j in kar)
+    fp['roar'] = True
+    jobs = [j for j in pipeline.build_jobs(ds(tmp_path, full_positive=fp), {}) if j.stage == 'fullpos']
+    roar = [j for j in jobs if j.name.startswith('retrained_')]
+    assert [j.name for j in roar] == ([f'retrained_{s}_p100' for s in STRATS]
+                                      + [f'retrained_rfam{r}_vuong_p7_{s}_p100' for r in RANKS for s in STRATS])
+    for j in roar:
+        assert '--roar-invert' not in j.args and j.args[-2:] == ['--roar-percent', '100'] and j.stage == 'fullpos'
+    assert roar[0].after == ('base',) and pipeline.is_srfamap_cond(roar[0].name)
+    assert roar[3].after == ('base', 'maps_vuong_p7') and roar[-1].after == ('base', 'maps_ctrl_vuong_p7')
+    assert pipeline.is_control_cond(roar[-1].name)
+    # the KAR jobs are untouched and the ROAR ones take new keys
+    assert [(j.name, j.args) for j in jobs if j not in roar] == [(j.name, j.args) for j in kar]
+    assert len({j.key for j in jobs}) == len(jobs)
+
+
+def test_pruned_rfam_caches_are_rebuilt_once_by_the_map_job_for_new_fullpos_conditions(tmp_path):
+    fp = {'strategies': ['postop'], 'rfam_variants': [VUONG], 'ranks': [1, 2, 3, 'neg', 'zero'], 'roar': True}
+    d = ds(tmp_path, stages=[], full_positive=fp)
+    split = pipeline.split_dir(d, 0)
+    os.makedirs(f'{split}/maps')
+    for f in ('weights.pth', 'test.json', 'features_cache.pt', 'test_features_cache.pt'):
+        open(f'{split}/{f}', 'w').write('x')
+    for t in ('train', 'dev', 'test'):
+        open(f'{split}/maps/{t}_saliency_raw.npy', 'w').write('x')
+    sched = pipeline.Scheduler.__new__(pipeline.Scheduler)
+    sched.cfg, sched.running, sched.adopted, sched.failed = {}, {}, {}, set()
+    sched.log_dir = str(tmp_path)
+    sched.event = lambda msg: None
+    sched.jobs = pipeline.build_jobs(d, {})
+    for j in sched.jobs:
+        j.ds_index, j.not_before = 0, 0.0
+    sched.by_key = {j.key: j for j in sched.jobs}
+    maps = {j.name: j for j in sched.jobs if j.kind == 'maps'}
+    files = maps['maps_vuong_p7'].done_files + maps['maps_ctrl_vuong_p7'].done_files
+    for f in files:                                          # test caches kept, train/dev pruned
+        open(f if os.path.basename(f).startswith('test_') else f + '.pruned', 'w').write('x')
+    assert all(j.done() for j in maps.values())
+    sched.pruned = {('x', 0, 'vuong_p7'), ('x', 0, 'vuong_p7 controls')}
+    names = {j.name for j in sched.candidates(now=1e12)}
+    assert set(maps) <= names and not any('_rfam' in n for n in names)   # maps first, conditions wait
+    assert not any(os.path.exists(f + '.pruned') for f in files)
+    assert not sched.pruned
+    for f in files:                                          # rebuilt: conditions go, nothing dropped again
+        open(f, 'w').write('x')
+    names = {j.name for j in sched.candidates(now=1e12)}
+    assert 'retrained_rfam1_vuong_p7_postop_p100' in names and 'retrained_rfamzero_vuong_p7_postop_p100' in names
 
 
 def test_controls_stage_can_be_kar_only_without_metrics(tmp_path):

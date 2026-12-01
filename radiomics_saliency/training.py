@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import time
 from pathlib import PurePath
 
@@ -8,12 +9,20 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import matthews_corrcoef, f1_score, accuracy_score, classification_report
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from tqdm import tqdm
 
 from radiomics_saliency import config
 from radiomics_saliency.feature_extraction import FEATURE_VERSION, generate_features
 from radiomics_saliency.models import get_model
 from radiomics_saliency.timing import report, timed
+
+# Written next to the weights of a model trained on folds. It holds the winning fold's
+# train/dev rows, which every later step of that model must use, and the scores of all folds.
+FOLDS_FILE = 'folds.json'
+# Upper bound of one fold's training; patience normally ends it far earlier (at most 347
+# epochs in the liver pilot).
+MAX_FOLD_EPOCHS = 3000
 
 
 class ModelTrainer:
@@ -125,26 +134,28 @@ class ModelTrainer:
                 progress.set_postfix(loss=np.mean(epoch_losses), epoch=self.current_epoch, refresh=False)
                 progress.update(len(i))
 
-    def train_model(self):
+    def train_model(self, by_loss=None, warmup=None, snapshot=None, max_epochs=None):
+        """Train until patience runs out. Selection, warm-up and snapshot default to config;
+        a fold passes its own (lowest dev loss, neither warm-up nor snapshot)."""
         criterion = torch.nn.CrossEntropyLoss(weight=self.class_weights)
         optimizer = torch.optim.Adam(self.model.parameters(), lr=float(config.learning_rate))
         epochs_without_improvement = 0
         # 'mcc': higher is better, starting from 0 so a single-class model (MCC 0) never
         # counts as an improvement. 'loss': lower is better, so the first epoch always
         # improves on +inf. See config.selection_criterion.
-        by_loss = config.selection_criterion == 'loss'
+        by_loss = config.selection_criterion == 'loss' if by_loss is None else by_loss
         if by_loss:
             self.best_metric = float('inf')
         # The first config.warmup_epochs epochs always train: no checkpoint is taken and
         # patience does not run, so neither an early lucky dev score nor a slow start
         # (MCC stuck at 0) can end training before the model has learned anything.
-        warmup = int(config.warmup_epochs)
+        warmup = int(config.warmup_epochs if warmup is None else warmup)
         # Optional early candidate inside the warm-up: the model at config.snapshot_epoch
         # is checkpointed whatever its dev score, and every later epoch must beat that
         # score to replace it. Some liver splits generalise best early and overfit later,
         # so this keeps an early model in the running without letting the noisy early
         # epochs around it be selected.
-        snapshot = int(config.snapshot_epoch)
+        snapshot = int(config.snapshot_epoch if snapshot is None else snapshot)
         if snapshot and snapshot > warmup:
             raise ValueError(f'snapshot_epoch ({snapshot}) must lie inside the warm-up '
                              f'({warmup} epochs); after it every epoch is a candidate anyway.')
@@ -176,6 +187,8 @@ class ModelTrainer:
             else:
                 epochs_without_improvement = epochs_without_improvement + 1
             if epochs_without_improvement >= self.patience_value:
+                break
+            if max_epochs and self.current_epoch >= max_epochs:
                 break
             self.current_epoch = self.current_epoch + 1
         best_path = f'{self.storage_path}/weights.pth'
@@ -254,11 +267,86 @@ def _check_feature_version(model_path, skip_training):
             f'width), but this run uses {config.glszm_max_size}. Run into a fresh results directory.')
 
 
+def check_training_rule(model_path):
+    """Refuse a retrain under another training rule than its base model's.
+
+    A tree whose base model and retrains follow different rules would compare them across
+    training protocols without saying so. Trees trained before folds have no FOLDS_FILE and
+    need --train-folds 0."""
+    path = f'{model_path}/{FOLDS_FILE}'
+    base = json.load(open(path))['n_folds'] if os.path.exists(path) else 0
+    if base != int(config.train_folds):
+        raise RuntimeError(
+            f'{model_path} holds a base model trained with {base} folds (0 = one train/dev split), '
+            f'but this run retrains with {config.train_folds}. Pass --train-folds {base}, or train '
+            f'the base model again into a fresh results directory.')
+
+
+def fit_scale(features, rows):
+    """Mean and sd of the given rows. A feature can lose all variance once ROAR masking
+    removes enough pixels (28 of 223 did so at 90% removal), and dividing by a zero sd turns
+    the whole cache into NaN, which then silently poisons training. Flooring the divisor
+    leaves such features at their centred value of zero instead. The floor is below the
+    smallest sd seen on unmasked data (2.3e-6), so no feature that works is altered."""
+    return (features[rows].mean(0, keepdim=True),
+            features[rows].std(0, unbiased=False, keepdim=True).clamp_min(1e-6))
+
+
+def draw_folds(labels, groups, n_folds, seed):
+    """(train rows, dev rows) of each fold of the pool, classes stratified. With ``groups``
+    (patient ids) a patient sits in one dev fold only, so it is never on both sides."""
+    labels = np.asarray(labels).reshape(-1)
+    rows = np.zeros(len(labels))
+    if groups is None:
+        return list(StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed).split(rows, labels))
+    return list(StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=seed).split(rows, labels, groups))
+
+
+def train_on_folds(raw, labels, raw_test, test_labels, folds, model_path, model_type_name,
+                   n_classes, device, seed_key, attempt):
+    """Train one model per fold and keep the one with the lowest dev loss.
+
+    Each fold scales the features on its own training rows, keeps its epoch of lowest dev
+    loss and stops after the trainer's patience. On liver base models this rejected the folds
+    that collapsed (1 of 60 runs at MCC 0, against 9 of 60 under the single-split rule); on
+    KAR 10% retrains from older maps it did not (28 of 240 under either rule). The dev folds
+    hold different patients, so the choice also favours an easy fold: the same fold won
+    nearly every seed of a split. Fold test scores are recorded, never used.
+
+    Leaves the winner's weights, test.json and validation.json in ``model_path`` and returns
+    the index of the winner and one record per fold."""
+    work = f'{model_path}/folds'
+    shutil.rmtree(work, ignore_errors=True)
+    records = []
+    for fold, (train, dev) in enumerate(folds):
+        storage = f'{work}/{fold}'
+        os.makedirs(storage)
+        m, s = fit_scale(raw, train)
+        seed = None if seed_key is None else training_seed(f'{seed_key}/f{fold}', attempt)
+        if seed is not None:
+            torch.manual_seed(seed)
+        model = get_model(model_type_name, device, raw.shape[1], n_classes)
+        model.to(device).to(torch.float)
+        trainer = ModelTrainer(model, device, (raw - m) / s, labels, train, dev, (raw_test - m) / s,
+                               test_labels, storage, config.train_batch_size)
+        trainer.train_model(by_loss=True, warmup=0, snapshot=0, max_epochs=MAX_FOLD_EPOCHS)
+        selected = trainer.model_metrics.get('dev', {})
+        records.append({'fold': fold, 'seed': seed, 'dev_loss': selected.get('loss', float('inf')),
+                        'dev_mcc': selected.get('mcc'), 'selected_epoch': selected.get('epoch'),
+                        'ran': trainer.current_epoch, 'test_mcc': trainer.model_metrics['test']['mcc']})
+    chosen = int(np.argmin([r['dev_loss'] for r in records]))
+    for name in ('weights.pth', 'test.json', 'validation.json'):
+        if os.path.exists(f'{work}/{chosen}/{name}'):
+            shutil.move(f'{work}/{chosen}/{name}', f'{model_path}/{name}')
+    shutil.rmtree(work)
+    return chosen, records
+
+
 def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_images,
                               test_labels, extraction_parameters, device, model_path,
                               feature_count, unique_labels, skip_training,
                               model_type_name, masks=None, test_masks=None,
-                              seed_key=None, attempt=0):
+                              seed_key=None, attempt=0, groups=None, fold_seed=0):
     """
     Train a model on the given images and return the model, trainer, features, and statistics.
 
@@ -266,6 +354,13 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
     ``training_seed(seed_key, attempt)`` immediately before the model is built, which fixes
     the initial weights and the dropout mask sequence of this run (batches are already
     deterministic). The seed is recorded in ``seed.json`` next to the weights.
+
+    With ``config.train_folds`` set, training runs on folds of the whole pool (see
+    train_on_folds): ``fold_seed`` draws them, ``groups`` keeps patients together, and each
+    fold has its own seed. ``indices_train``/``indices_dev`` then only give the provisional
+    scale of a fresh feature cache: the winner's rows and scale replace them, and the returned
+    trainer carries those rows, which is what every later step must use. A model loaded with
+    ``skip_training`` gets them back from FOLDS_FILE; one without it keeps the rows passed in.
     """
     _check_feature_version(model_path, skip_training)
     # Generate or load features
@@ -283,15 +378,7 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
         with torch.no_grad(), timed('features'):
             features = generate_features(images, extraction_parameters, True, masks=masks)
             test_features = generate_features(test_images, extraction_parameters, True, masks=test_masks)
-            m = features[indices_train].mean(0, keepdim=True)
-            s = features[indices_train].std(0, unbiased=False, keepdim=True)
-            # A feature can lose all variance once ROAR masking removes enough pixels
-            # (28 of 223 did so at 90% removal). Dividing by a zero std turns the whole
-            # cache into NaN, which then silently poisons training. Flooring the divisor
-            # leaves such features at their centred value of zero instead. The floor is
-            # below the smallest std seen on unmasked data (2.3e-6), so it does not
-            # alter behaviour for any feature that currently works.
-            s = s.clamp_min(1e-6)
+            m, s = fit_scale(features, indices_train)
             features -= m
             features /= s
             test_features -= m
@@ -304,6 +391,40 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                 json.dump({'feature_version': FEATURE_VERSION, 'grey_levels': int(config.grey_levels),
                            'glszm_max_size': int(config.glszm_max_size)}, f)
     feature_count = features.shape[1]
+    folds_path = f'{model_path}/{FOLDS_FILE}'
+    n_folds = int(config.train_folds)
+    fold_metrics = None
+    if not skip_training and n_folds:
+        with open(f'{model_path}/seed.json', 'w') as f:
+            json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'train_folds': n_folds,
+                       'fold_seed': int(fold_seed), 'selection_criterion': 'loss',
+                       'class_weighting': config.class_weighting, 'warmup_epochs': 0, 'snapshot_epoch': 0,
+                       'dropout': float(config.mlp_dropout),
+                       'learning_rate': float(config.learning_rate)}, f)
+        started = time.perf_counter()
+        raw, raw_test = features * s + m, test_features * s + m
+        folds = draw_folds(labels, groups, n_folds, fold_seed)
+        chosen, records = train_on_folds(raw, labels, raw_test, test_labels, folds, model_path, model_type_name,
+                                         len(unique_labels), device, seed_key, attempt)
+        indices_train, indices_dev = folds[chosen]
+        m, s = fit_scale(raw, indices_train)
+        features, test_features = (raw - m) / s, (raw_test - m) / s
+        for name, value in (('features', features), ('test_features', test_features), ('mean', m), ('std', s)):
+            torch.save(value, f'{model_path}/{name}_cache.pt')
+        with open(folds_path, 'w') as f:
+            json.dump({'n_folds': n_folds, 'fold_seed': int(fold_seed), 'chosen': chosen, 'folds': records,
+                       'train_rows': indices_train.tolist(), 'dev_rows': indices_dev.tolist()}, f)
+        fold_metrics = {name: json.load(open(f'{model_path}/{name}.json')) for name in ('test', 'validation')
+                        if os.path.exists(f'{model_path}/{name}.json')}
+        report('training', time.perf_counter() - started,
+               f'{n_folds} folds, {sum(r["ran"] for r in records)} epochs, fold {chosen} '
+               f'selected at epoch {records[chosen]["selected_epoch"]}')
+    elif skip_training and os.path.exists(folds_path):
+        with open(folds_path) as f:
+            kept = json.load(f)
+        indices_train, indices_dev = np.array(kept['train_rows']), np.array(kept['dev_rows'])
+    elif not skip_training and os.path.exists(folds_path):
+        os.remove(folds_path)     # this retrain replaces the fold model it describes
     # Create and train model
     seed = None if seed_key is None else training_seed(seed_key, attempt)
     if seed is not None:
@@ -314,7 +435,7 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
                                  test_features, test_labels, model_path,
                                  config.train_batch_size)
 
-    if not skip_training:
+    if not skip_training and not n_folds:
         with open(f'{model_path}/seed.json', 'w') as f:
             json.dump({'seed_key': seed_key, 'attempt': int(attempt), 'seed': seed,
                        'selection_criterion': config.selection_criterion,
@@ -331,5 +452,7 @@ def train_and_evaluate_model(images, labels, indices_train, indices_dev, test_im
     else:
         model_trainer.model.load_state_dict(
             torch.load(f'{model_path}/weights.pth', map_location=device))
+        if fold_metrics is not None:
+            model_trainer.model_metrics = {'test': fold_metrics.get('test'), 'dev': fold_metrics.get('validation')}
 
     return model, model_trainer, features, test_features, m, s

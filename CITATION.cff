@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the thesis it accompanies."
+title: "SRFAMap: Statistical Radiomic Features Attribution Mapping for Explaining Medical Image Classifiers"
+type: software
+license: MIT
+repository-code: "https://github.com/oleksandr-davydko/srfamap"
+authors:
+  - family-names: Davydko
+    given-names: Oleksandr
+preferred-citation:
+  type: thesis
+  thesis-type: "Doctor of Philosophy"
+  title: "SRFAMap: Statistical Radiomic Features Attribution Mapping for Explaining Medical Image Classifiers"
+  authors:
+    - family-names: Davydko
+      given-names: Oleksandr
+  institution:
+    name: "Technological University Dublin, School of Computer Science"
+  year: 2026
+  month: 11

@@ -25,7 +25,7 @@ from skimage.color import gray2rgba
 
 from radiomics_saliency.engines import rfam_engine
 from radiomics_saliency.engines.selection import build_high_saliency_exclusion_masks, class_prior_maps
-from radiomics_saliency.training import base_seed_key, train_and_evaluate_model
+from radiomics_saliency.training import base_seed_key, check_training_rule, train_and_evaluate_model
 from radiomics_saliency.visualization import prepare_images_for_serialization
 
 # Only the modes the methodology actually reports (Radiomics-ROAR-Methodology.md
@@ -76,7 +76,7 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
         roar_sign: str, roar_percent: float, roar_invert: bool,
         roar_map: str = 'saliency', activation_rank: int = None,
         random_seed: int = 0, skip_training: bool, model_type_name: str,
-        roar_only: bool = False, train_attempt: int = 0, predicted_labels: dict = None):
+        roar_only: bool = False, train_attempt: int = 0, predicted_labels: dict = None, groups=None):
     """Remove (ROAR) or keep-only (KAR, roar_invert=True) the selected pixels and
     retrain. Returns (roar_dir, model_retrained, model_trainer_retrained).
 
@@ -95,10 +95,15 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
     if not 0 < roar_percent <= 100:
         raise ValueError(f'roar_percent must be in (0, 100]; got {roar_percent}.')
     roar_percentile = 100 - roar_percent
+    if roar_only or not skip_training:
+        check_training_rule(model_path)
 
     def _ranking(split):
         if ranking_maps is not None and ranking_maps.get(split) is not None:
             return ranking_maps[split]
+        if roar_map == 'activation':
+            # RFAM caches may be references into the tree's map store (config.rfam_store)
+            return rfam_engine.load_rank_cache(ranking_map_paths[split])
         return np.load(ranking_map_paths[split])
 
     ranking_train = _ranking('train')
@@ -238,7 +243,7 @@ def run(images, labels, indices_train, indices_dev, test_images, test_labels,
         # '<dataset>/<split>/<condition dir>': every condition of every split trains on
         # its own reproducible seed, distinct from the base model's.
         seed_key=f'{base_seed_key(model_path)}/{os.path.basename(roar_dir)}',
-        attempt=train_attempt,
+        attempt=train_attempt, groups=groups, fold_seed=random_seed,
     )
 
     print(f'Retrained model evaluation completed. Metrics saved to {roar_dir}.')

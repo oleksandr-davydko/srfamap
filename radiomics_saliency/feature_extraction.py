@@ -76,6 +76,52 @@ def get_matrix_func_by_method(method: str, **kwargs):
         raise Exception('Method {} not implemented'.format(method))
 
 
+def cell_handouts(method, matrix, image, **parameters):
+    """How many shares of a cell's attribution its back-projection hands out, so that
+    projecting attribution / handouts leaves the map summing to the cell's attribution.
+    0 for cells absent from the image, which no pixel receives anything from.
+
+    GLCM: 2 pixels of each pair, and a pair is counted twice in the symmetric matrix's
+    cells, so 2 * count. GLRLM, GLSZM: every pixel of every run or zone. GLDM: the centre
+    and its dependents. NGTDM: n_i and p_i go to the centres, s_i also to their neighbours.
+    Zones clipped into GLSZM's last column have no size in the matrix, so that column is
+    counted from the image."""
+    x = np.asarray(matrix, dtype='float64')
+    sizes = np.arange(1, x.shape[1] + 1, dtype='float64')[None, :]
+    prepared = prepare_radiomics_rs_image(image)
+    if method == 'glcm':
+        return 2 * x
+    if method in ('glrlm', 'gldm'):
+        return x * sizes
+    if method == 'glszm':
+        handouts = x * sizes
+        last = np.zeros(x.shape, dtype='float32')
+        last[:, -1] = 1
+        members = get_mapping_method(method, **parameters)(
+            image=prepared, attributions=prepare_radiomics_rs_attributions(last)) > 0
+        handouts[:, -1] = np.bincount(prepared[members], minlength=x.shape[0])
+        return handouts
+    if method == 'ngtdm':
+        delta = parameters['delta']
+        roi = (prepared > 0) if parameters['omit_zeros'] else np.ones(prepared.shape, dtype=bool)
+        padded = np.pad(roi.astype('int64'), delta)
+        size = 2 * delta + 1
+        neighbours = sum(padded[r:r + prepared.shape[0], c:c + prepared.shape[1]]
+                         for r in range(size) for c in range(size)) - roi
+        centres = roi & (neighbours > 0)
+        credited = np.bincount(prepared[centres], weights=1 + neighbours[centres], minlength=x.shape[0])
+        return np.stack([x[:, 0], x[:, 0], credited], axis=1)
+    raise Exception('Method {} not implemented'.format(method))
+
+
+def share_attributions(method, attributions, matrix, image, **parameters):
+    """Cell attributions divided by their handouts (cell_handouts): a pixel then receives
+    its share of a cell instead of the whole cell. Absent cells stay 0."""
+    handouts = cell_handouts(method, matrix, image, **parameters)
+    return np.divide(attributions, handouts, out=np.zeros(handouts.shape, dtype='float64'),
+                     where=handouts > 0).astype('float32')
+
+
 def prepare_radiomics_rs_image(image: np.ndarray) -> np.ndarray:
     image_array = np.asarray(image)
     image_array = np.squeeze(image_array)
@@ -351,6 +397,40 @@ def get_texture_matrices(image, feature_configs, mask=None):
         except:
             print(method)
     return matrices
+
+
+def get_occluded_matrix_func_by_method(method: str, **kwargs):
+    """Batched, incremental counterpart of get_matrix_func_by_method for occluded copies:
+    f(image, boxes, threads) -> (K, rows, cols) float32, row k equal to the method's matrix
+    of `image` with box k (inclusive r0, r1, c0, c1) masked out (radiomics_rs/src/occlusion.rs)."""
+    if method == 'glcm':
+        return partial(r.occluded_glcm, angle=kwargs['angle'], distance=kwargs['distance'],
+                       omit_zeros=kwargs['omit_zeros'])
+    elif method == 'glrlm':
+        return partial(r.occluded_glrlm, omit_zeros=kwargs['omit_zeros'])
+    elif method == 'glszm':
+        return partial(r.occluded_glszm, omit_zeros=kwargs['omit_zeros'], max_size=kwargs['max_size'])
+    elif method == 'gldm':
+        return partial(r.occluded_gldm, alpha=kwargs['alpha'], delta=kwargs['delta'], omit_zeros=kwargs['omit_zeros'])
+    elif method == 'ngtdm':
+        return partial(r.occluded_ngtdm, delta=kwargs['delta'], omit_zeros=kwargs['omit_zeros'])
+    else:
+        raise Exception('Method {} not implemented'.format(method))
+
+
+def get_occluded_texture_matrices(image, feature_configs, boxes, threads=0):
+    """get_texture_matrices of every occluded copy of `image` at once: one (K, rows, cols)
+    float32 array per configuration, row k equal to
+    get_texture_matrices(image, feature_configs, mask=<box k set to 1>)[i].
+
+    `boxes` is (K, 4) of inclusive (r0, r1, c0, c1). Only the cells a box can change are
+    recomputed (see radiomics_rs/src/occlusion.rs), so a copy costs about the patch's
+    neighbourhood instead of the whole image. `threads` 0 uses rayon's global pool
+    (RAYON_NUM_THREADS)."""
+    prepared_image = prepare_radiomics_rs_image(image)
+    boxes = np.ascontiguousarray(np.asarray(boxes, dtype=np.int64).reshape(-1, 4))
+    return [get_occluded_matrix_func_by_method(method, **parameters)(prepared_image, boxes, threads=int(threads))
+            for method, parameters in feature_configs]
 
 
 def generate_features(images, feature_configs, use_progress=False, masks=None):

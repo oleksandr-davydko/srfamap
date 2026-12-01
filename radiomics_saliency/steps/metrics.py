@@ -2,9 +2,11 @@
 
 Visualizes the test-set saliency map and the top-3 RFAM ranks as PNG overlays, then
 computes faithfulness/stability/sparseness metrics (via
-``SaliencyMapGenerator.compute_map_metrics``) for the saliency map (SMM) and each RFAM
-rank (AMM1/2/3), writing ``faithfulness.csv`` (``faithfulness_<variant>.csv`` for any RFAM
-variant but the legacy PyRadiomics one; see ``rfam_engine.rfam_variant``).
+``SaliencyMapGenerator.compute_map_metrics``) for each RFAM rank (AMM1/2/3), writing
+``faithfulness.csv`` (``faithfulness_<variant>.csv`` for any RFAM variant but the legacy
+PyRadiomics one; see ``rfam_engine.rfam_variant``). The saliency map (SMM) is scored once
+per split by ``run_srfamap`` (``faithfulness_smm.csv``); files written before 2026-11-08
+also carry SMM columns.
 
 Reads ``rfam_test_maps`` as a ``{rank: (N,H,W) array}`` dict (ranks 1..3 required) instead
 of the old code's ``test_activation_maps[:, 0/1/2]`` slices of one combined array -- the
@@ -61,11 +63,16 @@ def rfam_explainer(saliency_map_generator, extraction_parameters, medians, selec
 
 
 def saliency_explainer(saliency_map_generator):
-    """Relative Input Stability's re-explanation of a perturbed image with the SRFAMap."""
+    """Relative Input Stability's re-explanation of a perturbed image with the SRFAMap.
+
+    It calls generate_saliency_maps, not generate_saliency_map, which turns any error (a
+    CUDA out-of-memory among them) into an all-zero map: until 2026-11-08 such a failure
+    became a silent RIS value (243 of 372 rows of Kermany 256 split 1) instead of a failed job."""
     def generate_saliency_map_for_pertrubation(model, inputs, targets):
         if inputs.ndim == 4 and inputs.shape[1] == 1:
             inputs = inputs[:, 0]
-        saliency_map = saliency_map_generator.generate_saliency_map(inputs[0].astype('uint8'), int(targets[0]))
+        saliency_map = saliency_map_generator.generate_saliency_maps(
+            np.asarray([inputs[0].astype('uint8')]), np.asarray([int(targets[0])]), n_steps=None, batch_size=1)[0]
         return saliency_map.reshape((1, 1) + saliency_map.shape)
     return generate_saliency_map_for_pertrubation
 
@@ -92,7 +99,8 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
     variant = f'_{label}' if label else ''
 
     print('Saving saliency map visualizations...')
-    os.makedirs(f'{model_path}/maps/saliency', exist_ok=True)
+    if test_saliency_maps is not None:
+        os.makedirs(f'{model_path}/maps/saliency', exist_ok=True)
     os.makedirs(f'{model_path}/maps/activation{variant}_1', exist_ok=True)
     os.makedirs(f'{model_path}/maps/activation{variant}_2', exist_ok=True)
     os.makedirs(f'{model_path}/maps/activation{variant}_3', exist_ok=True)
@@ -103,9 +111,10 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
             pred_label = int(predicted_labels_test[i])
             true_label = int(np.asarray(test_labels[i]).reshape(-1)[0])
 
-            blend_image_with_mask(
-                f'{model_path}/maps/saliency/{i}_label_{pred_label}_true_{true_label}.png',
-                image, test_saliency_maps[i])
+            if test_saliency_maps is not None:
+                blend_image_with_mask(
+                    f'{model_path}/maps/saliency/{i}_label_{pred_label}_true_{true_label}.png',
+                    image, test_saliency_maps[i])
             blend_image_with_mask(
                 f'{model_path}/maps/activation{variant}_1/{i}_label_{pred_label}_true_{true_label}.png',
                 image, rfam_test_maps[1][i])
@@ -119,20 +128,18 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
     def activation_explainer(rank):
         return rfam_explainer(saliency_map_generator, extraction_parameters, medians, rank)
 
-    generate_saliency_map_for_pertrubation = saliency_explainer(saliency_map_generator)
-
     # Every map explains the PREDICTED class, so the metrics must score that class too:
-    # Faithfulness Correlation reads the model output for this target and Relative Input
+    # Faithfulness Estimate reads the model output for this target and Relative Input
     # Stability re-explains the perturbed image for it. Until 2026-11-01 the true labels were
     # passed, so on misclassified images a predicted-class map was scored against the true
-    # class (scripts/fcris_pred_unit.py recomputes those rows). One (1,) row per image, like
+    # class (metrics written before then are stale on those rows). One (1,) row per image, like
     # test_labels: quantus hands labels[i] to the explainers, which read targets[0].
     targets = np.asarray(predicted_labels_test).reshape(-1, 1)
+    # The SRFAMap (SMM) is NOT scored here (2026-11-08): run_srfamap writes it once per split
+    # to faithfulness_smm.csv. Until then every RFAM variant's file recomputed the SMM columns
+    # too, the same work again per variant (about a quarter of the job) and a second, noisier
+    # draw of the SMM stability.
     print('Computing faithfulness metrics...')
-    with timed('metrics SMM'):
-        smm_metrics = saliency_map_generator.compute_map_metrics(
-            test_images, test_saliency_maps, targets,
-            generate_saliency_map_for_pertrubation)
     with timed('metrics AMM1'):
         amm_metrics = saliency_map_generator.compute_map_metrics(
             test_images, rfam_test_maps[1], targets,
@@ -146,40 +153,35 @@ def run(test_images, test_labels, test_ids, test_saliency_maps, rfam_test_maps: 
             test_images, rfam_test_maps[3], targets,
             activation_explainer(3))
 
-    columns = [
-        'ImageId',
-        'SMM_FaithfulnessCorrelation',
-        'SMM_Sparseness',
-        'SMM_RelativeInputStability',
-        'AMM1_FaithfulnessCorrelation',
-        'AMM1_Sparseness',
-        'AMM1_RelativeInputStability',
-        'AMM2_FaithfulnessCorrelation',
-        'AMM2_Sparseness',
-        'AMM2_RelativeInputStability',
-        'AMM3_FaithfulnessCorrelation',
-        'AMM3_Sparseness',
-        'AMM3_RelativeInputStability',
-    ]
+    ids = np.asarray(test_ids if test_ids is not None else np.arange(test_images.shape[0]))
+    table = {'ImageId': ids}
+    for prefix, m in (('AMM1', amm_metrics), ('AMM2', amm_metrics2), ('AMM3', amm_metrics3)):
+        table.update(metric_columns(prefix, m))
+    pd.DataFrame(table).to_csv(f'{model_path}/faithfulness{variant}.csv', sep=';')
 
-    faithfulness_metrics_data = np.column_stack([
-            np.asarray(test_ids if test_ids is not None else np.arange(test_images.shape[0])),
-        np.asarray(smm_metrics['faithfulnessCorrelation']),
-        np.asarray(smm_metrics['sparseness']),
-        np.asarray(smm_metrics['relativeInputStability']),
-        np.asarray(amm_metrics['faithfulnessCorrelation']),
-        np.asarray(amm_metrics['sparseness']),
-        np.asarray(amm_metrics['relativeInputStability']),
-        np.asarray(amm_metrics2['faithfulnessCorrelation']),
-        np.asarray(amm_metrics2['sparseness']),
-        np.asarray(amm_metrics2['relativeInputStability']),
-        np.asarray(amm_metrics3['faithfulnessCorrelation']),
-        np.asarray(amm_metrics3['sparseness']),
-        np.asarray(amm_metrics3['relativeInputStability']),
-    ])
 
-    faithfulness_metrics_df = pd.DataFrame(columns=columns, data=faithfulness_metrics_data)
-    faithfulness_metrics_df.to_csv(f'{model_path}/faithfulness{variant}.csv', sep=';')
+def metric_columns(prefix, m):
+    """The CSV columns of one map's metrics. Faithfulness Estimate (Pearson and Spearman)
+    replaced Faithfulness Correlation on 2026-11-08; older files keep the
+    ``<prefix>_FaithfulnessCorrelation`` column."""
+    return {f'{prefix}_FaithfulnessEstimate': np.asarray(m['faithfulnessEstimate']),
+            f'{prefix}_FaithfulnessEstimateSpearman': np.asarray(m['faithfulnessEstimateSpearman']),
+            f'{prefix}_Sparseness': np.asarray(m['sparseness']),
+            f'{prefix}_RelativeInputStability': np.asarray(m['relativeInputStability'])}
+
+
+def run_srfamap(test_images, test_ids, test_saliency_maps, predicted_labels_test,
+                saliency_map_generator: SaliencyMapGenerator, model_path):
+    """The SRFAMap's metrics alone, no RFAM: ``faithfulness_smm.csv`` with the SMM columns of
+    ``run``, the same targets and explainer, no visualizations."""
+    targets = np.asarray(predicted_labels_test).reshape(-1, 1)
+    with timed('metrics SMM'):
+        smm = saliency_map_generator.compute_map_metrics(
+            test_images, test_saliency_maps, targets, saliency_explainer(saliency_map_generator))
+    pd.DataFrame({
+        'ImageId': np.asarray(test_ids if test_ids is not None else np.arange(test_images.shape[0])),
+        **metric_columns('SMM', smm),
+    }).to_csv(f'{model_path}/faithfulness_smm.csv', sep=';')
 
 
 def _run_controls(test_images, test_labels, test_ids, rfam_test_maps, predicted_labels_test,
@@ -210,12 +212,7 @@ def _run_controls(test_images, test_labels, test_ids, rfam_test_maps, predicted_
         with timed(f'metrics AMM{selection}'):
             m = saliency_map_generator.compute_map_metrics(
                 test_images, maps, np.asarray(predicted_labels_test).reshape(-1, 1), explain)
-        prefix = f'AMM{selection}'
-        columns = ['ImageId', f'{prefix}_FaithfulnessCorrelation', f'{prefix}_Sparseness',
-                   f'{prefix}_RelativeInputStability']
-        data = np.column_stack([
-            np.asarray(test_ids if test_ids is not None else np.arange(test_images.shape[0])),
-            np.asarray(m['faithfulnessCorrelation']), np.asarray(m['sparseness']),
-            np.asarray(m['relativeInputStability'])])
-        pd.DataFrame(columns=columns, data=data).to_csv(
-            f'{model_path}/faithfulness{variant}_{selection}.csv', sep=';')
+        pd.DataFrame({
+            'ImageId': np.asarray(test_ids if test_ids is not None else np.arange(test_images.shape[0])),
+            **metric_columns(f'AMM{selection}', m),
+        }).to_csv(f'{model_path}/faithfulness{variant}_{selection}.csv', sep=';')

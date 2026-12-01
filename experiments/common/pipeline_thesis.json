@@ -1,0 +1,944 @@
+{
+  "_doc": "Thesis runs (Chapter 3), for experiments/common/pipeline.py. Base models are trained with five patient-grouped folds (lowest dev loss); SRFAMap maps attribute the predicted-class logit with stratified shared IG references. Grid per base tree: SRFAMap KAR/ROAR 10-100%, sliding RFAM (rs_bw1_r3) ranks 1-3 KAR/ROAR 10-90%, Vuong RFAM (vuong_p7) ranks 1-3 KAR/ROAR 100%, 7x7 occlusion KAR 10-90%, least-valuable-feature RFAM control KAR (sliding 10%, Vuong 100%), and the XAI metrics of every map. \"mem\" = measured peak GPU MiB per job kind.",
+  "repo": "${SRFAMAP_REPO}",
+  "python": "${SRFAMAP_PYTHON}",
+  "data": "${SRFAMAP_DATA}",
+  "log_dir": "${SRFAMAP_RESULTS}/logs/pipeline",
+  "gpus": {
+    "compute": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "metrics": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  "_gpus": "GPU indices and the limits below describe the 4 x 16 GB machine the thesis ran on; adjust them to yours.",
+  "defer_metrics": false,
+  "max_per_gpu_by_kind": {
+    "cond": 8,
+    "metrics": 2,
+    "maps": 1
+  },
+  "budget_mib": 14500,
+  "free_margin_mib": 800,
+  "max_jobs_per_gpu": 8,
+  "max_total_jobs": 32,
+  "min_free_disk_gb": 10,
+  "max_attempts": 3,
+  "oom_backoff_s": 600,
+  "poll_s": 15,
+  "completeness_required": false,
+  "common_args": "--completeness-sample 64 --dropout 0.5 --train-attempt 2",
+  "max_runtime_s": {
+    "base": 172800,
+    "maps": 10800,
+    "cond": 14400,
+    "metrics": 43200,
+    "maps_occlusion": 360000
+  },
+  "controls": true,
+  "prune_caches": false,
+  "max_heavy_per_gpu": 2,
+  "shares": [
+    10,
+    30,
+    50,
+    70,
+    90,
+    100
+  ],
+  "exclude_conds": [
+    "^(keep|retrained)_rfam[123]_rs_bw1_r3_.+_p100$",
+    "^(keep|retrained)_rfam\\w+_vuong_p7_.+_p(10|30|50|70|90)$",
+    "^(keep|retrained)_occ_.+_p100$"
+  ],
+  "_exclude_conds": "Left out of the grid: the sliding RFAM at 100% (it has no threshold, so 100% keeps the whole image); Vuong RFAM below 100% (binary maps, so a lower share only breaks ties by pixel position); occlusion at 100%.",
+  "control_keep": "^keep_rfamzero_(rs_bw1_r3_.+_p10|vuong_p7_.+_p100)$",
+  "_control_keep": "Control: RFAM of the least valuable feature (smallest |IG|), KAR only, sliding RFAM at 10% and Vuong RFAM at 100%; the most-negative-feature control is not run.",
+  "controls_with_main": true,
+  "datasets": [
+    {
+      "_doc": "Liver steatosis ultrasound, full field (experiment 1).",
+      "dn": "liver_fatty",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3300,
+        "maps": 3400,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "liver_logit_cv5",
+      "tree": "liver_logit",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main",
+        "controls"
+      ],
+      "rfam": true,
+      "metrics": true,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        },
+        {
+          "tag": "vuong_p7",
+          "args": "--activation-method vuong",
+          "cache_kind": "binary"
+        }
+      ],
+      "sal_directions": [
+        "KAR",
+        "ROAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "occlusion": {
+        "patch": 7,
+        "stride": 7,
+        "workers": 3,
+        "directions": [
+          "KAR"
+        ],
+        "strategies": [
+          "postop",
+          "random-control",
+          "least-attributed"
+        ]
+      },
+      "control_directions": [
+        "KAR"
+      ],
+      "control_metrics": false
+    },
+    {
+      "_doc": "Liver steatosis ultrasound, liver ROI only (experiment 2).",
+      "dn": "liver_fatty_masked",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3300,
+        "maps": 3400,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "liver_masked_logit_cv5",
+      "tree": "liver_masked_logit",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main",
+        "controls"
+      ],
+      "rfam": true,
+      "metrics": true,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        },
+        {
+          "tag": "vuong_p7",
+          "args": "--activation-method vuong",
+          "cache_kind": "binary"
+        }
+      ],
+      "sal_directions": [
+        "KAR",
+        "ROAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "occlusion": {
+        "patch": 7,
+        "stride": 7,
+        "workers": 3,
+        "directions": [
+          "KAR"
+        ],
+        "strategies": [
+          "postop",
+          "random-control",
+          "least-attributed"
+        ]
+      },
+      "control_directions": [
+        "KAR"
+      ],
+      "control_metrics": false
+    },
+    {
+      "_doc": "Shenzhen/Montgomery chest X-ray, full field (experiment 1).",
+      "dn": "raw_tuberculosis",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3500,
+        "maps": 4500,
+        "cond": 700,
+        "metrics": 3200,
+        "maps_occlusion": 1500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "raw_tuberculosis_logit_cv5",
+      "tree": "raw_tuberculosis_logit",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main",
+        "controls"
+      ],
+      "rfam": true,
+      "metrics": true,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        },
+        {
+          "tag": "vuong_p7",
+          "args": "--activation-method vuong",
+          "cache_kind": "binary"
+        }
+      ],
+      "sal_directions": [
+        "KAR",
+        "ROAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "occlusion": {
+        "patch": 7,
+        "stride": 7,
+        "workers": 4,
+        "directions": [
+          "KAR"
+        ],
+        "strategies": [
+          "postop",
+          "random-control",
+          "least-attributed"
+        ]
+      },
+      "control_directions": [
+        "KAR"
+      ],
+      "control_metrics": false
+    },
+    {
+      "_doc": "Shenzhen/Montgomery chest X-ray, lung ROI only (experiment 2).",
+      "dn": "tuberculosis",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3300,
+        "maps": 3800,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "tuberculosis_masked_logit_cv5",
+      "tree": "tuberculosis_masked_logit",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main",
+        "controls"
+      ],
+      "rfam": true,
+      "metrics": true,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        },
+        {
+          "tag": "vuong_p7",
+          "args": "--activation-method vuong",
+          "cache_kind": "binary"
+        }
+      ],
+      "sal_directions": [
+        "KAR",
+        "ROAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "occlusion": {
+        "patch": 7,
+        "stride": 7,
+        "workers": 3,
+        "directions": [
+          "KAR"
+        ],
+        "strategies": [
+          "postop",
+          "random-control",
+          "least-attributed"
+        ]
+      },
+      "control_directions": [
+        "KAR"
+      ],
+      "control_metrics": false
+    },
+    {
+      "_doc": "Kermany pediatric pneumonia chest X-ray, 64 grey levels (experiment 1).",
+      "dn": "kermany_pneumonia",
+      "extra": "--resample-heldout --attribution-mode logit --grey-levels 64 --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3100,
+        "maps": 2500,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_vuong_p7": 2000
+      },
+      "name": "kermany_pneumonia_gl64_cv5",
+      "tree": "kermany_pneumonia_gl64",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main",
+        "controls"
+      ],
+      "rfam": true,
+      "metrics": true,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        },
+        {
+          "tag": "vuong_p7",
+          "args": "--activation-method vuong",
+          "cache_kind": "binary"
+        }
+      ],
+      "sal_directions": [
+        "KAR",
+        "ROAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "occlusion": {
+        "patch": 7,
+        "stride": 7,
+        "workers": 4,
+        "directions": [
+          "KAR"
+        ],
+        "strategies": [
+          "postop",
+          "random-control",
+          "least-attributed"
+        ]
+      },
+      "control_directions": [
+        "KAR"
+      ],
+      "control_metrics": false
+    },
+    {
+      "_doc": "BloodMNIST, pooled and re-split (4000 balanced images), 64 grey levels (experiment 1).",
+      "dn": "medmnist_blood",
+      "extra": "--pool-splits --resample-heldout --subsample 4000 --balance-labels --attribution-mode logit --grey-levels 64 --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3100,
+        "maps": 2500,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 1000,
+        "maps_vuong_p7": 2000
+      },
+      "name": "bloodmnist_pool_gl64_cv5",
+      "tree": "bloodmnist_pool_gl64",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main",
+        "controls"
+      ],
+      "rfam": true,
+      "metrics": true,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        },
+        {
+          "tag": "vuong_p7",
+          "args": "--activation-method vuong",
+          "cache_kind": "binary"
+        }
+      ],
+      "sal_directions": [
+        "KAR",
+        "ROAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "occlusion": {
+        "patch": 7,
+        "stride": 7,
+        "workers": 4,
+        "directions": [
+          "KAR"
+        ],
+        "strategies": [
+          "postop",
+          "random-control",
+          "least-attributed"
+        ]
+      },
+      "control_directions": [
+        "KAR"
+      ],
+      "control_metrics": false
+    },
+    {
+      "_doc": "Experiment 7, single feature: liver_logit base models (copied, seeded), SRFAMap maps rebuilt through each image's own RFAM rank-1 feature only (--isolate-feature rank1); SRFAMap KAR 10% and 100% and SRFAMap metrics.",
+      "dn": "liver_fatty",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --isolate-feature rank1",
+      "mem": {
+        "base": 3300,
+        "maps": 3400,
+        "cond": 600,
+        "metrics": 3400,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "liver_logit_iso_cv5",
+      "tree": "liver_logit",
+      "out": "${SRFAMAP_RESULTS}/isolate_feature",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "seeded": true,
+      "cond_keep": "^keep_.+_p(10|100)$"
+    },
+    {
+      "_doc": "Experiment 7, single feature: liver_masked_logit base models (copied, seeded), SRFAMap maps rebuilt through each image's own RFAM rank-1 feature only (--isolate-feature rank1); SRFAMap KAR 10% and 100% and SRFAMap metrics.",
+      "dn": "liver_fatty_masked",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --isolate-feature rank1",
+      "mem": {
+        "base": 3300,
+        "maps": 3400,
+        "cond": 600,
+        "metrics": 3400,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "liver_masked_logit_iso_cv5",
+      "tree": "liver_masked_logit",
+      "out": "${SRFAMAP_RESULTS}/isolate_feature",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "seeded": true,
+      "cond_keep": "^keep_.+_p(10|100)$"
+    },
+    {
+      "_doc": "Experiment 7, single feature: raw_tuberculosis_logit base models (copied, seeded), SRFAMap maps rebuilt through each image's own RFAM rank-1 feature only (--isolate-feature rank1); SRFAMap KAR 10% and 100% and SRFAMap metrics.",
+      "dn": "raw_tuberculosis",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --isolate-feature rank1",
+      "mem": {
+        "base": 3500,
+        "maps": 4500,
+        "cond": 700,
+        "metrics": 3400,
+        "maps_occlusion": 1500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "raw_tuberculosis_logit_iso_cv5",
+      "tree": "raw_tuberculosis_logit",
+      "out": "${SRFAMAP_RESULTS}/isolate_feature",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "seeded": true,
+      "cond_keep": "^keep_.+_p(10|100)$"
+    },
+    {
+      "_doc": "Experiment 7, single feature: tuberculosis_masked_logit base models (copied, seeded), SRFAMap maps rebuilt through each image's own RFAM rank-1 feature only (--isolate-feature rank1); SRFAMap KAR 10% and 100% and SRFAMap metrics.",
+      "dn": "tuberculosis",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --isolate-feature rank1",
+      "mem": {
+        "base": 3300,
+        "maps": 3800,
+        "cond": 600,
+        "metrics": 3400,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "tuberculosis_masked_logit_iso_cv5",
+      "tree": "tuberculosis_masked_logit",
+      "out": "${SRFAMAP_RESULTS}/isolate_feature",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "seeded": true,
+      "cond_keep": "^keep_.+_p(10|100)$"
+    },
+    {
+      "_doc": "Experiment 7, single feature: kermany_pneumonia_gl64 base models (copied, seeded), SRFAMap maps rebuilt through each image's own RFAM rank-1 feature only (--isolate-feature rank1); SRFAMap KAR 10% and 100% and SRFAMap metrics.",
+      "dn": "kermany_pneumonia",
+      "extra": "--resample-heldout --attribution-mode logit --grey-levels 64 --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --isolate-feature rank1",
+      "mem": {
+        "base": 3100,
+        "maps": 2500,
+        "cond": 600,
+        "metrics": 3400,
+        "maps_vuong_p7": 2000
+      },
+      "name": "kermany_pneumonia_gl64_iso_cv5",
+      "tree": "kermany_pneumonia_gl64",
+      "out": "${SRFAMAP_RESULTS}/isolate_feature",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "seeded": true,
+      "cond_keep": "^keep_.+_p(10|100)$"
+    },
+    {
+      "_doc": "Experiment 7, single feature: bloodmnist_pool_gl64 base models (copied, seeded), SRFAMap maps rebuilt through each image's own RFAM rank-1 feature only (--isolate-feature rank1); SRFAMap KAR 10% and 100% and SRFAMap metrics.",
+      "dn": "medmnist_blood",
+      "extra": "--pool-splits --resample-heldout --subsample 4000 --balance-labels --attribution-mode logit --grey-levels 64 --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --isolate-feature rank1",
+      "mem": {
+        "base": 3100,
+        "maps": 2500,
+        "cond": 600,
+        "metrics": 3400,
+        "maps_occlusion": 1000,
+        "maps_vuong_p7": 2000
+      },
+      "name": "bloodmnist_pool_gl64_iso_cv5",
+      "tree": "bloodmnist_pool_gl64",
+      "out": "${SRFAMAP_RESULTS}/isolate_feature",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop",
+        "random-control",
+        "least-attributed"
+      ],
+      "seeded": true,
+      "cond_keep": "^keep_.+_p(10|100)$"
+    },
+    {
+      "_doc": "Experiment 6, grey levels: liver ROI at 64 grey levels, trained from scratch; KAR 10% and 100% of SRFAMap and rank-1 RFAM (sliding 10%, Vuong 100%), and their metrics.",
+      "dn": "liver_fatty_masked",
+      "extra": "--resample-heldout --attribution-mode logit --grey-levels 64 --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3300,
+        "maps": 3400,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "liver_masked_gl64_cv5",
+      "tree": "liver_masked_gl64",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main"
+      ],
+      "rfam": true,
+      "metrics": true,
+      "srfamap_metrics": true,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        },
+        {
+          "tag": "vuong_p7",
+          "args": "--activation-method vuong",
+          "cache_kind": "binary"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "rfam_directions": [
+        "KAR"
+      ],
+      "cond_keep": "^keep_(postop_p10|postop_p100|rfam1_rs_bw1_r3_postop_p10|rfam1_vuong_p7_postop_p100)$"
+    },
+    {
+      "_doc": "Experiment 6, grey levels: Kermany at 256 grey levels (no --grey-levels), trained from scratch; base models, SRFAMap maps and SRFAMap KAR 10% postop here, the RFAM rank-1 and 100% KAR conditions by experiments/common/make_queues.py (--kermany-splits).",
+      "dn": "kermany_pneumonia",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1",
+      "mem": {
+        "base": 3100,
+        "maps": 2500,
+        "cond": 600,
+        "metrics": 2900
+      },
+      "name": "kermany_pneumonia_logit_cv5",
+      "tree": "kermany_pneumonia_logit",
+      "out": "${SRFAMAP_RESULTS}",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": false,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "cond_keep": "^keep_postop_p10$"
+    },
+    {
+      "_doc": "Experiment 4, model randomisation: liver_logit base models (copied, seeded), SRFAMap maps of a randomly re-initialised network (--randomize-weights split, own seed per split); SRFAMap KAR 10% postop.",
+      "dn": "liver_fatty",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --randomize-weights split",
+      "mem": {
+        "base": 3300,
+        "maps": 3400,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "liver_logit_rand_cv5",
+      "tree": "liver_logit",
+      "out": "${SRFAMAP_RESULTS}/random_weights",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": false,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "cond_keep": "^keep_postop_p10$",
+      "seeded": true
+    },
+    {
+      "_doc": "Experiment 4, model randomisation: liver_masked_logit base models (copied, seeded), SRFAMap maps of a randomly re-initialised network (--randomize-weights split, own seed per split); SRFAMap KAR 10% postop.",
+      "dn": "liver_fatty_masked",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --randomize-weights split",
+      "mem": {
+        "base": 3300,
+        "maps": 3400,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "liver_masked_logit_rand_cv5",
+      "tree": "liver_masked_logit",
+      "out": "${SRFAMAP_RESULTS}/random_weights",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": false,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "cond_keep": "^keep_postop_p10$",
+      "seeded": true
+    },
+    {
+      "_doc": "Experiment 4, model randomisation: raw_tuberculosis_logit base models (copied, seeded), SRFAMap maps of a randomly re-initialised network (--randomize-weights split, own seed per split); SRFAMap KAR 10% postop.",
+      "dn": "raw_tuberculosis",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --randomize-weights split",
+      "mem": {
+        "base": 3500,
+        "maps": 4500,
+        "cond": 700,
+        "metrics": 3200,
+        "maps_occlusion": 1500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "raw_tuberculosis_logit_rand_cv5",
+      "tree": "raw_tuberculosis_logit",
+      "out": "${SRFAMAP_RESULTS}/random_weights",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": false,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "cond_keep": "^keep_postop_p10$",
+      "seeded": true
+    },
+    {
+      "_doc": "Experiment 4, model randomisation: tuberculosis_masked_logit base models (copied, seeded), SRFAMap maps of a randomly re-initialised network (--randomize-weights split, own seed per split); SRFAMap KAR 10% postop.",
+      "dn": "tuberculosis",
+      "extra": "--resample-heldout --attribution-mode logit --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --randomize-weights split",
+      "mem": {
+        "base": 3300,
+        "maps": 3800,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 2500,
+        "maps_vuong_p7": 2000
+      },
+      "name": "tuberculosis_masked_logit_rand_cv5",
+      "tree": "tuberculosis_masked_logit",
+      "out": "${SRFAMAP_RESULTS}/random_weights",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": false,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "cond_keep": "^keep_postop_p10$",
+      "seeded": true
+    },
+    {
+      "_doc": "Experiment 4, model randomisation: kermany_pneumonia_gl64 base models (copied, seeded), SRFAMap maps of a randomly re-initialised network (--randomize-weights split, own seed per split); SRFAMap KAR 10% postop.",
+      "dn": "kermany_pneumonia",
+      "extra": "--resample-heldout --attribution-mode logit --grey-levels 64 --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --randomize-weights split",
+      "mem": {
+        "base": 3100,
+        "maps": 2500,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_vuong_p7": 2000
+      },
+      "name": "kermany_pneumonia_gl64_rand_cv5",
+      "tree": "kermany_pneumonia_gl64",
+      "out": "${SRFAMAP_RESULTS}/random_weights",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": false,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "cond_keep": "^keep_postop_p10$",
+      "seeded": true
+    },
+    {
+      "_doc": "Experiment 4, model randomisation: bloodmnist_pool_gl64 base models (copied, seeded), SRFAMap maps of a randomly re-initialised network (--randomize-weights split, own seed per split); SRFAMap KAR 10% postop.",
+      "dn": "medmnist_blood",
+      "extra": "--pool-splits --resample-heldout --subsample 4000 --balance-labels --attribution-mode logit --grey-levels 64 --ig-baseline stratified --share-attributions --eg-baseline-chunk 1 --randomize-weights split",
+      "mem": {
+        "base": 3100,
+        "maps": 2500,
+        "cond": 600,
+        "metrics": 2900,
+        "maps_occlusion": 1000,
+        "maps_vuong_p7": 2000
+      },
+      "name": "bloodmnist_pool_gl64_rand_cv5",
+      "tree": "bloodmnist_pool_gl64",
+      "out": "${SRFAMAP_RESULTS}/random_weights",
+      "stages": [
+        "main"
+      ],
+      "rfam": false,
+      "metrics": false,
+      "srfamap_metrics": false,
+      "variants": [
+        {
+          "tag": "rs_bw1_r3",
+          "args": "--activation-bin-width 1 --rfam-store"
+        }
+      ],
+      "sal_directions": [
+        "KAR"
+      ],
+      "sal_strategies": [
+        "postop"
+      ],
+      "cond_keep": "^keep_postop_p10$",
+      "seeded": true
+    }
+  ]
+}

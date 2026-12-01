@@ -45,7 +45,7 @@ def run(images_train, images_dev, images_test,
     # Same score as the SRFAMap of this run (--attribution-mode).
     target = getattr(saliency_map_generator, 'attribution_mode', 'pairwise')
     settings = occlusion_settings(patch, stride, target)
-    print(f'Occlusion: patch {patch}, stride {stride}, target {target}, {int(occlusion_workers)} workers')
+    print(f'Occlusion: patch {patch}, stride {stride}, target {target}, {int(occlusion_workers)} threads')
     inputs = {'train': (images_train, predicted_labels_train), 'dev': (images_dev, predicted_labels_dev),
               'test': (images_test, predicted_labels_test)}
     maps = {}

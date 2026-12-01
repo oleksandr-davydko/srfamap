@@ -5,6 +5,7 @@ extern crate pyo3;
 mod explanations;
 pub mod texture_matrices;
 pub mod voxel_kernels;
+pub mod occlusion;
 mod tests;
 
 use itertools::Itertools;
@@ -327,6 +328,103 @@ fn region_ngtdm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u16>, boxes: 
     Ok(z.into_pyarray_bound(py))
 }
 
+fn parse_patches(boxes: &PyReadonlyArray2<'_, i64>, image_shape: &[usize]) -> PyResult<Vec<occlusion::Patch>> {
+    Ok(parse_regions(boxes, image_shape)?.into_iter()
+        .map(|(r0, r1, c0, c1)| occlusion::Patch { r0: r0 as usize, r1: r1 as usize, c0: c0 as usize, c1: c1 as usize })
+        .collect())
+}
+
+/// Run `f` on a rayon pool of `threads` threads (0 = the global pool, RAYON_NUM_THREADS).
+/// Pools are built once per thread count and kept.
+fn with_threads<T: Send>(threads: usize, f: impl FnOnce() -> T + Send) -> T {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    if threads == 0 {
+        return f();
+    }
+    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    let pool = POOLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap()
+        .entry(threads)
+        .or_insert_with(|| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()))
+        .clone();
+    pool.install(f)
+}
+
+fn check_2d(image: &numpy::ndarray::ArrayView2<u8>) -> PyResult<()> {
+    if image.is_empty() {
+        return Err(PyValueError::new_err("image is empty"));
+    }
+    Ok(())
+}
+
+/// Texture matrices of occluded copies of `image`, one per box of `boxes` ((K, 4),
+/// inclusive (r0, r1, c0, c1)): (K, 256, 256) float32, each equal to `glcm(image,
+/// mask=box)`. See `occlusion`.
+#[pyfunction]
+#[pyo3(signature = (image, boxes, angle, distance, omit_zeros, threads=0))]
+fn occluded_glcm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u8>, boxes: PyReadonlyArray2<'py, i64>,
+                      angle: u16, distance: usize, omit_zeros: bool, threads: usize) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    if ![0, 45, 90, 135].contains(&angle) || distance < 1 {
+        return Err(PyValueError::new_err(format!("unsupported GLCM offset: angle {angle}, distance {distance}")));
+    }
+    let x = image.as_array();
+    check_2d(&x)?;
+    let patches = parse_patches(&boxes, x.shape())?;
+    let z = py.allow_threads(|| with_threads(threads, || occlusion::occluded_glcm(x, angle, distance, omit_zeros, &patches)));
+    Ok(z.into_pyarray_bound(py))
+}
+
+/// As `occluded_glcm`, for `glrlm`: (K, 256, image width).
+#[pyfunction]
+#[pyo3(signature = (image, boxes, omit_zeros, threads=0))]
+fn occluded_glrlm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u8>, boxes: PyReadonlyArray2<'py, i64>,
+                       omit_zeros: bool, threads: usize) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let x = image.as_array();
+    check_2d(&x)?;
+    let patches = parse_patches(&boxes, x.shape())?;
+    let z = py.allow_threads(|| with_threads(threads, || occlusion::occluded_glrlm(x, omit_zeros, &patches)));
+    Ok(z.into_pyarray_bound(py))
+}
+
+/// As `occluded_glcm`, for `glszm`: (K, 256, max_size); max_size must be fixed (> 0).
+#[pyfunction]
+#[pyo3(signature = (image, boxes, omit_zeros, max_size, threads=0))]
+fn occluded_glszm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u8>, boxes: PyReadonlyArray2<'py, i64>,
+                       omit_zeros: bool, max_size: usize, threads: usize) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    if max_size == 0 {
+        return Err(PyValueError::new_err("occluded_glszm needs max_size > 0: every copy must have the same width"));
+    }
+    let x = image.as_array();
+    check_2d(&x)?;
+    let patches = parse_patches(&boxes, x.shape())?;
+    let z = py.allow_threads(|| with_threads(threads, || occlusion::occluded_glszm(x, omit_zeros, max_size, &patches)));
+    Ok(z.into_pyarray_bound(py))
+}
+
+/// As `occluded_glcm`, for `gldm`: (K, 256, 256).
+#[pyfunction]
+#[pyo3(signature = (image, boxes, alpha, delta, omit_zeros, threads=0))]
+fn occluded_gldm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u8>, boxes: PyReadonlyArray2<'py, i64>,
+                      alpha: u8, delta: usize, omit_zeros: bool, threads: usize) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let x = image.as_array();
+    check_2d(&x)?;
+    let patches = parse_patches(&boxes, x.shape())?;
+    let z = py.allow_threads(|| with_threads(threads, || occlusion::occluded_gldm(x, alpha, delta, omit_zeros, &patches)));
+    Ok(z.into_pyarray_bound(py))
+}
+
+/// As `occluded_glcm`, for `ngtdm`: (K, 256, 3).
+#[pyfunction]
+#[pyo3(signature = (image, boxes, delta, omit_zeros, threads=0))]
+fn occluded_ngtdm<'py>(py: Python<'py>, image: PyReadonlyArray2<'py, u8>, boxes: PyReadonlyArray2<'py, i64>,
+                       delta: usize, omit_zeros: bool, threads: usize) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    let x = image.as_array();
+    check_2d(&x)?;
+    let patches = parse_patches(&boxes, x.shape())?;
+    let z = py.allow_threads(|| with_threads(threads, || occlusion::occluded_ngtdm(x, delta, omit_zeros, &patches)));
+    Ok(z.into_pyarray_bound(py))
+}
+
 #[pymodule]
 #[pyo3(name="radiomics_rs")]
 fn radiomics_rs<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
@@ -347,5 +445,10 @@ fn radiomics_rs<'py>(m: &Bound<'py, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(region_glszm))?;
     m.add_wrapped(wrap_pyfunction!(region_gldm))?;
     m.add_wrapped(wrap_pyfunction!(region_ngtdm))?;
+    m.add_wrapped(wrap_pyfunction!(occluded_glcm))?;
+    m.add_wrapped(wrap_pyfunction!(occluded_glrlm))?;
+    m.add_wrapped(wrap_pyfunction!(occluded_glszm))?;
+    m.add_wrapped(wrap_pyfunction!(occluded_gldm))?;
+    m.add_wrapped(wrap_pyfunction!(occluded_ngtdm))?;
     Ok(())
 }

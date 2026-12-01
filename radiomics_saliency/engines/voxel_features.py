@@ -14,7 +14,7 @@ Each map is the feature the classifier was trained on, evaluated in the kernel:
   averaged both over every direction (all 4 * distance offsets at Chebyshev distance
   ``distance``), so GLCM configs differing only in angle got identical maps.
 * GLSZM, GLDM and NGTDM follow PyRadiomics' C code and give PyRadiomics' maps
-  (tests/test_voxel_features_vs_pyradiomics.py, scripts/rfam_fast_compare.py).
+  (tests/test_voxel_features_vs_pyradiomics.py).
 * Feature formulas are PyRadiomics' (the GLRLM/GLSZM/GLDM/NGTDM layers are the
   classifier's own, tested against PyRadiomics; GLCM is vectorised here over each voxel's
   kernel grey levels).
